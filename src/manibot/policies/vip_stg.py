@@ -6,11 +6,20 @@
   늘 eval. crop(학습 랜덤·평가 중앙) -> bilinear 224 -> ImageNet 정규화. 인코더는 bf16.
 - 특징 표준화: 카메라별로 차원별 평균, 크기는 차원별 표준편차의 RMS 스칼라 하나(원본 _camera_stats — 차원별로
   나누면 거의 상수인 차원이 미세조정 중 수천 배로 커져 STG 손실이 폭주했다).
-- stg_head: global_cond -> num_bins 선형층 하나(bias 없음). 손실 = BC + stg_weight * CE, 행은 bc_mask/stg_mask 로 가른다.
+- stg_head: 희민 e180fad(2026-10-30) 이후의 '논문 구성'을 따른다(2026-11-25 반영, 사용자 "현재 방식으로 STG를 다시 학습") —
+  MLP head_hidden [256, 256](ReLU, 마지막 층 bias 없음), 입력은 프레임마다 카메라 특징만(image_only, state 는 UNet 에만).
+  설정 키가 없으면 예전 선형층 하나·global_cond 전체(10-21 이식판, R1~R3 체크포인트)로 만든다 — 원본과 같은 하위 호환.
+  손실 = BC + stg_weight * CE, 행은 bc_mask/stg_mask 로 가른다.
   라운드 학습은 BC 를 샘플 가중한다 — 배치에 bc_weight 가 있으면 (1/B)Σ w·l (기본, weighting=linear · sirius),
   bc_rate 가 있으면 batch_shares 의 배치 몫((가), weighting=batch_share). CE 는 가중하지 않는다(계획 결정 8).
 원본과 다른 것: UNet·노이즈 스케줄러·BC 손실·정규화 전처리는 기존 base 와 같은 LeRobot DiffusionPolicy 그대로다
 (이미지는 전처리기가 ImageNet 으로 이미 정규화해 들어온다 — 채널별 선형 정규화와 bilinear 보간은 순서를 바꿔도 같다).
+
+인코더 선택 vip_stg.encoder (2026-11-26, 계획 결정 25 — 사용자·희민 "모든 비전인코더는 ResNet18로", 희민: VIP 로 할
+이유가 크게 없다): resnet18 = 기존 base DP(policy=diffusion)와 똑같은 인코더(scratch ResNet18·GroupNorm·spatial softmax,
+카메라별 따로)·UNet·스케줄러를 DiffusionModel 생성자 그대로 만들고 STG 헤드만 붙인다. 그래서 DP 와 DP+STG 의 차이는
+STG 헤드와 그 손실뿐이다(사용자 11-09 "정책 자신의 인코더로 하는게 좋다 ... 그래야지 이게 학습한건지 아닌지를 제대로
+비교"). 특징 표준화·VIP 가중치·인코더 lr 배율은 VIP 전용이다. 키가 없으면 vip — R1~R3·11-25 체크포인트 하위 호환.
 """
 
 import einops
@@ -100,30 +109,61 @@ class VipEncoder(nn.Module):
 
 
 class VipStgDiffusionModel(DiffusionModel):
-    def __init__(self, config, num_bins, crop_shape, size, frozen_stages):
-        # DiffusionModel.__init__ 은 ResNet18 인코더와 그 크기의 UNet 을 만든다 — 인코더가 바뀌면 조건 차원이
-        # 달라지므로 부모 생성자를 건너뛰고 같은 부품(UNet·스케줄러)을 VIP 특징 차원으로 만든다.
-        nn.Module.__init__(self)
-        self.config = config
+    def __init__(self, config, num_bins, crop_shape, size, frozen_stages, head_hidden=(), image_only=False,
+                 encoder="vip"):
         n_cameras = len(config.image_features)
-        self.rgb_encoder = VipEncoder(n_cameras, crop_shape, size, frozen_stages)
-        global_cond_dim = (config.robot_state_feature.shape[0] + VIP_DIM * n_cameras) * config.n_obs_steps
-        self.unet = DiffusionConditionalUnet1d(config, global_cond_dim=global_cond_dim)
-        self.noise_scheduler = _make_noise_scheduler(
-            config.noise_scheduler_type,
-            num_train_timesteps=config.num_train_timesteps,
-            beta_start=config.beta_start,
-            beta_end=config.beta_end,
-            beta_schedule=config.beta_schedule,
-            clip_sample=config.clip_sample,
-            clip_sample_range=config.clip_sample_range,
-            prediction_type=config.prediction_type,
-        )
-        self.num_inference_steps = (config.num_inference_steps if config.num_inference_steps is not None
-                                    else self.noise_scheduler.config.num_train_timesteps)
-        self.stg_head = nn.Linear(global_cond_dim, num_bins, bias=False)
+        if encoder == "resnet18":
+            # base DP 와 같은 생성자 — 인코더·UNet·스케줄러가 policy=diffusion 과 똑같다(결정 25)
+            DiffusionModel.__init__(self, config)
+            enc = self.rgb_encoder[0] if isinstance(self.rgb_encoder, nn.ModuleList) else self.rgb_encoder
+            feat_dim = enc.feature_dim
+        elif encoder == "vip":
+            # DiffusionModel.__init__ 은 ResNet18 인코더와 그 크기의 UNet 을 만든다 — 인코더가 바뀌면 조건 차원이
+            # 달라지므로 부모 생성자를 건너뛰고 같은 부품(UNet·스케줄러)을 VIP 특징 차원으로 만든다.
+            nn.Module.__init__(self)
+            self.config = config
+            self.rgb_encoder = VipEncoder(n_cameras, crop_shape, size, frozen_stages)
+            feat_dim = VIP_DIM
+            self.unet = DiffusionConditionalUnet1d(
+                config, global_cond_dim=(config.robot_state_feature.shape[0] + feat_dim * n_cameras) * config.n_obs_steps)
+            self.noise_scheduler = _make_noise_scheduler(
+                config.noise_scheduler_type,
+                num_train_timesteps=config.num_train_timesteps,
+                beta_start=config.beta_start,
+                beta_end=config.beta_end,
+                beta_schedule=config.beta_schedule,
+                clip_sample=config.clip_sample,
+                clip_sample_range=config.clip_sample_range,
+                prediction_type=config.prediction_type,
+            )
+            self.num_inference_steps = (config.num_inference_steps if config.num_inference_steps is not None
+                                        else self.noise_scheduler.config.num_train_timesteps)
+        else:
+            raise ValueError(f"policy.vip_stg.encoder={encoder!r} — vip | resnet18")
+        self.encoder_type = encoder
+        self.state_dim = config.robot_state_feature.shape[0]
+        self.per_step = self.state_dim + feat_dim * n_cameras
+        global_cond_dim = self.per_step * config.n_obs_steps
+        self.stg_image_only = bool(image_only)
+        in_dim = (feat_dim * n_cameras * config.n_obs_steps) if self.stg_image_only else global_cond_dim
+        if not head_hidden:
+            self.stg_head = nn.Linear(in_dim, num_bins, bias=False)     # 예전 판과 같은 모양·키
+        else:
+            layers = []
+            for h in head_hidden:
+                layers += [nn.Linear(in_dim, h), nn.ReLU()]
+                in_dim = h
+            self.stg_head = nn.Sequential(*layers, nn.Linear(in_dim, num_bins, bias=False))
+
+    def stg_input(self, global_cond):
+        """global_cond (B, To * (state + 카메라 특징)) -> STG 헤드 입력. image_only 면 프레임마다 state 뒤 카메라 구간만."""
+        if not self.stg_image_only:
+            return global_cond
+        return global_cond.reshape(global_cond.shape[0], -1, self.per_step)[..., self.state_dim:].flatten(1)
 
     def _prepare_global_conditioning(self, batch):
+        if self.encoder_type == "resnet18":
+            return DiffusionModel._prepare_global_conditioning(self, batch)
         b, s = batch[OBS_STATE].shape[:2]
         images = batch[OBS_IMAGES]  # (b, s, n, c, h, w)
         feats = [batch[OBS_STATE]]
@@ -158,13 +198,15 @@ class VipStgDiffusionModel(DiffusionModel):
 
 
 class VipStgDiffusionPolicy(DiffusionPolicy):
-    def __init__(self, config, num_bins, crop_shape, size, frozen_stages, encoder_lr_scale, optim):
-        # DiffusionPolicy.__init__ 은 DiffusionModel(ResNet18) 을 만든다 — 같은 일을 VIP 모델로 한다.
+    def __init__(self, config, num_bins, crop_shape, size, frozen_stages, encoder_lr_scale, optim,
+                 head_hidden=(), image_only=False, encoder="vip"):
+        # DiffusionPolicy.__init__ 은 DiffusionModel(ResNet18) 을 만든다 — 같은 일을 STG 헤드가 붙은 모델로 한다.
         PreTrainedPolicy.__init__(self, config)
         config.validate_features()
         self.config = config
         self._queues = None
-        self.diffusion = VipStgDiffusionModel(config, num_bins, crop_shape, size, frozen_stages)
+        self.diffusion = VipStgDiffusionModel(config, num_bins, crop_shape, size, frozen_stages,
+                                              head_hidden=head_hidden, image_only=image_only, encoder=encoder)
         self.encoder_lr_scale = float(encoder_lr_scale)
         self._optim = dict(optim)
         self.stg_weight = 0.0  # 학습기가 warmup 으로 올린다
@@ -208,7 +250,7 @@ class VipStgDiffusionPolicy(DiffusionPolicy):
     def _stg_logits(self, global_cond):
         # 원본은 헤드를 fp32 로 돌린다(학습기에 autocast 가 없다) — AMP 안에서도 헤드만 fp32 로 계산한다
         with torch.autocast("cuda", enabled=False):
-            return self.diffusion.stg_head(global_cond.float())
+            return self.diffusion.stg_head(self.diffusion.stg_input(global_cond.float()))
 
     @torch.no_grad()
     def stg_distribution(self, batch):
@@ -237,7 +279,10 @@ def make_vip_stg_policy(cfg, dataset_meta, stats):
     policy = VipStgDiffusionPolicy(
         config, num_bins=vs.num_bins, crop_shape=cfg.crop_shape, size=vs.size,
         frozen_stages=list(vs.frozen_stages), encoder_lr_scale=vs.encoder_lr_scale,
+        head_hidden=list(vs.get("head_hidden", None) or []), image_only=bool(vs.get("image_only", False)),
+        encoder=vs.get("encoder", "vip"),
         optim={"lr": cfg.optimizer_lr, "betas": cfg.optimizer_betas, "eps": cfg.optimizer_eps,
                "weight_decay": cfg.optimizer_weight_decay})
-    policy.diffusion.rgb_encoder.grad_checkpoint = bool(vs.get("grad_checkpoint", False))
+    if policy.diffusion.encoder_type == "vip":
+        policy.diffusion.rgb_encoder.grad_checkpoint = bool(vs.get("grad_checkpoint", False))
     return policy, pre, post

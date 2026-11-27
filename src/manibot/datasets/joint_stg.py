@@ -10,16 +10,18 @@
 
 라운드 학습(R1~)에서 더하는 것 (2026-10-22) — 노션 계획 페이지 결정 6·8·16 과 10-22 가중 정의.
 결정 경위·사용자 발언은 scripts/train_vip_stg.py docstring 의 "라운드 학습 기록":
-- round_pools: 시연 전부 · 개입 에피소드는 첫 개입부터 · 개입 없는 에피소드 전부. BC·STG 풀이 같다.
+- round_pools: 시연 전부 · 개입 에피소드는 첫 개입부터 · 개입 없는 에피소드 전부. BC·STG 풀이 같다
+  (intv_robot=true 면 BC 에만 intv_robot_pool 을 더한다).
 - chunk_rates: 직전 라운드 STG 의 d 로 샘플 행동 창의 진척률(양 끝 / 할인). BC 배치 가중(policies/vip_stg.py)이 쓴다.
 - linear_weights: 진척률을 샘플 가중으로(시연 1 · 개입 max(1,Δ) · robot max(0,Δ)) — 기본 방식(weighting=linear).
 - sirius_weights: 같은 풀에 SIRIUS 클래스 상수 가중(weighting=sirius, 10-24 결정 22) — 가중 규칙만 바꾼 비교 조건.
+- intv_robot_pool: 개입 에피소드의 개입 전 robot 샘플을 BC 풀에 더할 때(intv_robot=true, 11-03) 행동 창 과반으로 클래스.
 """
 
 import numpy as np
 import torch
 
-from manibot.utils.intervention_labels import LABEL_INTV, LABEL_ROLLOUT
+from manibot.utils.intervention_labels import LABEL_INTV, LABEL_PREINTV, LABEL_ROLLOUT, relabel_preintv
 
 
 def steps_to_go(episode_data_index):
@@ -78,6 +80,34 @@ def round_pools(episode_data_index, action_mode, n_demo):
     return keep, floor
 
 
+def intv_robot_pool(episode_data_index, action_mode, n_demo, delta, k_preintv=15):
+    """(add, add_intv) — 둘 다 (N,) bool. 개입 에피소드의 개입 전 샘플 중 BC 풀에 더할 것과, 그중 개입 클래스로 셀 것.
+    사용자 11-03: "개입한 에피소드의 robot action 샘플도 학습하자 ... 다수결 방식으로 pre-intervention 샘플은 버리고"
+    · "dp loss에만 적용해" — STG 풀은 round_pools 그대로 두고 이 샘플은 BC 에만 쓴다(호출하는 쪽).
+    샘플 t 의 행동 창(delta, 에피소드 밖은 경계 프레임 — chunk_rates 와 같은 규칙) 라벨로 과반을 센다.
+    라벨 = 개입 직전 k_preintv 프레임 preintv · 그 앞 robot · 개입 intv (k 15 = SIRIUS 코드, losses/sirius.py frame_labels).
+    동률이면 preintv 가 아닌 쪽(losses/sirius.py majority 와 같다). preintv 과반 = 더하지 않음 · intv 과반 = 개입 클래스 ·
+    robot 과반 = robot 클래스. 그래서 개입 과반 청크에 preintv 칸이 2~8개, robot 과반 청크에 1~8개 섞일 수 있다
+    (창 16 · k 15 일 때 개입 시점 o 기준 o-7..o-1 · o-29..o-22 — 사용자가 다수결로 받아들인 섞임)."""
+    mode = np.asarray(action_mode).ravel()
+    delta = np.asarray(delta)
+    add, add_intv = np.zeros(len(mode), bool), np.zeros(len(mode), bool)
+    for ep, (s, e) in enumerate(zip(episode_data_index["from"], episode_data_index["to"])):
+        s, e = int(s), int(e)
+        intv = mode[s:e] == LABEL_INTV
+        if ep < n_demo or not intv.any():
+            continue
+        on = int(np.argmax(intv))
+        lab = relabel_preintv(mode[s:e], k=k_preintv)
+        win = lab[np.clip(np.arange(on)[:, None] + delta, 0, e - s - 1)]          # (on, H) 개입 전 샘플의 행동 창
+        cnt = np.stack([(win == c).sum(1) for c in (LABEL_ROLLOUT, LABEL_INTV, LABEL_PREINTV)], 1).astype(float)
+        cnt[:, 2] -= 0.5                                                          # 동률이면 preintv 가 아닌 쪽
+        cls = cnt.argmax(1)                                                       # 0 robot · 1 intv · 2 preintv
+        add[s:s + on] = cls != 2
+        add_intv[s:s + on] = cls == 1
+    return add, add_intv
+
+
 def chunk_rates(d, episode_data_index, delta, method, gamma):
     """(N,) 샘플 t 의 STG 진척률. d: (N,) 프레임별 남은 스텝 추정(score_stg) · delta: 행동 창 오프셋(t-1..t+14).
     창의 행동마다 r_k = d(o_j) - d(o_{j+1}) (j = t+delta[k], 그 행동 전후 관측). 창이 에피소드 밖이면 경계 프레임의 d 를
@@ -129,6 +159,22 @@ def sirius_weights(kind):
     return np.where(kind < 0, 0.0, table[np.clip(kind, 0, 2)])
 
 
+def sirius_stg_weights(rate, kind):
+    """(N,) 결정 26 (2026-11-27 사용자): SIRIUS 클래스 몫은 그대로 두고, robot 클래스 몫만 STG 진척률 비율로 robot 샘플끼리 나눈다.
+    사용자: "robot action만 STG로 평가해서 sirius방식에서 나눠갖는것" · "점수 s는 너의 이해가 맞아".
+    시연 1 · 개입 0.5/P(intv) (sirius_weights 와 같다) · robot w_i = w_robot · s_i / mean(s),
+      s = max(0, Δ) (직전 라운드 STG 의 양 끝 진척률, 결정 19) · w_robot = max(0, 0.5 - P(demo)) / P(robot) · mean = 풀 안 robot 전체.
+    robot 클래스 합(Σ w_i)은 SIRIUS 와 같고 분배만 바뀐다 — 진척이 큰 robot 샘플이 몫을 더 가져간다. s 가 모두 0 이면 robot 은 0."""
+    rate, kind = np.asarray(rate, dtype=np.float64), np.asarray(kind)
+    w = sirius_weights(kind).astype(np.float64)
+    robot = kind == 2
+    if robot.any():
+        s = np.maximum(0.0, rate[robot])
+        m = s.mean()
+        w[robot] = w[robot] * (s / m if m > 0 else 0.0)
+    return w
+
+
 class JointStgDataset(torch.utils.data.Dataset):
     def __init__(self, base, stg_idx, labels, num_bins, bc_rate=None, bc_floor=None, bc_weight=None):
         """bc_rate·bc_floor: (N,) 라운드 학습의 BC 샘플 진척률과 하한 대상 (weighting=batch_share).
@@ -170,6 +216,24 @@ class JointStgDataset(torch.utils.data.Dataset):
         if self.bc_weight is not None:
             item["bc_weight"] = torch.tensor(float(self.bc_weight[frame]), dtype=torch.float32)
         return item
+
+
+class StgBatchSampler:
+    """STG 풀만 epoch 마다 섞어 배치로 — 헤드만 학습할 때(결정 29). 인덱스는 JointStgDataset 의 STG 역할(프레임 + n)."""
+
+    def __init__(self, stg_idx, n_frames, batch, seed):
+        self.stg_idx, self.n, self.batch = np.asarray(stg_idx), n_frames, batch
+        self.seed, self.epoch = seed, 0
+
+    def __len__(self):
+        return int(np.ceil(len(self.stg_idx) / self.batch))
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self.epoch)
+        self.epoch += 1
+        perm = rng.permutation(self.stg_idx)
+        for b in range(len(self)):
+            yield [int(i) + self.n for i in perm[b * self.batch:(b + 1) * self.batch]]
 
 
 class JointBatchSampler:

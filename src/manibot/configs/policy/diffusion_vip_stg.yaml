@@ -38,12 +38,15 @@ policy:
     use_film_scale_modulation: true
 
   vip_stg:
+    encoder: vip                # vip | resnet18 (= base DP 와 같은 인코더, diffusion_r18_stg.yaml). 아래 weights~encoder_lr_scale 은 vip 전용
     weights: ${base_dir}/data/vip/model.pt    # VIP 공식 resnet50 (pytorch.s3.amazonaws.com/models/rl/vip/model.pt)
     size: 224
     frozen_stages: [conv1, bn1, layer1, layer2]   # layer3·layer4·fc 만 미세조정
     grad_checkpoint: false      # true 면 layer3·layer4 활성값을 역전파 때 재계산(결과 같음, 메모리↓ 시간↑) — 16GB 용
     encoder_lr_scale: 0.1
     num_bins: 512
+    head_hidden: [256, 256]     # 희민 e180fad '논문 구성' MLP 헤드 (2026-11-25). [] = 예전 선형층 하나
+    image_only: true            # 헤드는 카메라 특징만(state 는 UNet 에만). 키가 없는 예전 설정(R1~R3)은 선형·global_cond 전체
     bc_batch: 64                # train.batch_size 와 같게 둔다 — BC 쪽 배치는 기존 base 와 같다
     stg_batch: 64
     val_fraction: 0.2           # STG 풀에서만 뺀다. BC 는 모든 에피소드
@@ -59,4 +62,9 @@ policy:
     weighting: linear           # linear = 시연 1 · 개입 max(1,Δ) · robot max(0,Δ) 를 곱해 배치 크기로 평균 (10-22 결정)
                                 # batch_share = (가) 배치 몫 max(0,Δ)/Σ, 시연·개입 하한 1/B (비교 실험용)
                                 # sirius = 같은 풀에 SIRIUS 클래스 상수 가중(시연 1 · 개입 0.5/P · robot 나머지, preintv 0) — 가중 규칙만 바꾼 비교 (10-24 결정 22)
+                                # sirius_stg = sirius 클래스 몫 + robot 몫을 robot 샘플끼리 max(0,Δ) 비율로 나눔 (11-27 결정 26, DP-STG 시스템)
     n_demo_episodes: 50         # 데이터 앞쪽 시연 에피소드 수 — 시연은 merge_zarr 가 action_mode 를 robot 으로 채워 라벨로 못 가른다
+    head_only_from: null        # 결정 29(11-27): 일반 DP 체크포인트 폴더를 주면 그 정책을 고정하고 STG 헤드만 학습한다(train_head_only)
+    head_epochs: 200            # 헤드만 학습할 때 길이 = 이 값 x ceil(STG 풀 / stg_batch) (200 epoch 규칙, 결정 25)
+    intv_robot: false           # true = 개입 에피소드의 개입 전 robot 샘플도 BC(DP 손실)에 — 행동 창 과반이 preintv(개입 직전 15)인
+                                # 청크만 버린다. STG 풀은 그대로 (11-03 사용자, 기본 false = 결정 6)

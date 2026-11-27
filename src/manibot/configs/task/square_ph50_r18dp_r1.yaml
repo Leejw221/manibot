@@ -1,0 +1,19 @@
+# @package _global_
+
+# **공개 square-ph 50판 — ResNet18 라운드 1 데이터 (STG 가중 텀프로젝트, 노션 계획 결정 25~29)**
+#
+# 시연   data/square_ph50_zarr                 7,468 프레임 · 50 에피소드 (사람 시연)
+# 배포1  data/ph50_r18dp_deploy_r1_zarr        4,802 프레임 · 28 판 · 개입 2,531 (19 판) · 무개입 성공 9 판
+#        일반 DP dp-sq-base200ep-s0 22,400 (EMA)로 수집(11-27) · seed 1001 · 개입 = SquareSmoothExpert(결정 28)
+#        라운드 종료 = 누적 개입 프레임 >= 시연 7,468 x 1/3
+#        결정 29 로 DP+STG 쪽도 같은 DP 를 정책으로 쓰므로 두 시스템 공통 후보(공유 여부는 사용자 결정 전)
+#
+# ⚠ stats 는 시연 것을 그대로 쓴다 (merge_zarr 가 그렇게 둔다).
+
+defaults:
+  - square_ph50
+  - _self_
+
+task:
+  name: square_ph50_r18dp_r1
+  dataset_root: ${oc.env:MANIBOT_DATASETS_DIR,data}/square_ph50_r18dp_r1_zarr

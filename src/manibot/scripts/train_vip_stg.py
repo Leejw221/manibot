@@ -13,6 +13,9 @@ train.py 의 PolicyTrainer 를 그대로 쓰고 두 가지만 덧붙인다(train
     python -m manibot.scripts.train_vip_stg task=square_ph50 policy=diffusion_vip_stg seed=0 \
         policy.vip_stg.weight=<lambda> train.steps=50000 val.val_online_freq=0 wandb.project=<project>
     # 16GB GPU 는 policy.vip_stg.grad_checkpoint=true · 중단 뒤 이어서: resume=true session=<같은 이름>
+    # STG 헤드만 (결정 29, 11-27): 학습이 끝난 일반 DP(policy=diffusion) 체크포인트를 고정하고 그 EMA 인코더 특징으로 헤드만
+    python -m manibot.scripts.train_vip_stg task=square_ph50 policy=diffusion_r18_stg seed=0 \
+        policy.vip_stg.head_only_from=<DP 체크포인트 폴더> policy.vip_stg.val_fraction=0 wandb.enable=false session=<이름>
     # 라운드 학습 (R1~): 직전 라운드 STG 로 채점(score_stg)한 뒤 그 점수로 풀·BC 가중을 만든다
     python -m manibot.scripts.train_vip_stg task=square_ph50_vip_r1 policy=diffusion_vip_stg seed=0 \
         +policy.drop_n_last_frames=0 policy.vip_stg.stg_scores=<npz> policy.vip_stg.rate=two \
@@ -50,6 +53,12 @@ https://app.notion.com/p/400bd012de0081159d75c0a54b2b0f2a 의 결정 목록 — 
   가중치 산정 방식이 더 좋다는 것을 보이고 싶은거잖아" -> "공동 학습을 한 후 sirius 방식의 가중치도 학습해서 평가" ·
   보조 손실은 "똑같이 적용해야" (가중 규칙이 아니라 시스템 쪽 요소라 양쪽에 같이 둔다). 규칙은 datasets/joint_stg.py
   sirius_weights. R1 풀에선 개입 2.211 · robot 0 [손 계산 10-24].
+- intv_robot=true (11-03, 사용자 — 기본 false = 결정 6 그대로): 개입 에피소드의 개입 전 robot 샘플도 BC(DP 손실)에 쓴다.
+  행동 창 과반으로 클래스를 정해 preintv(개입 직전 15) 과반 청크만 버린다(datasets/joint_stg.py intv_robot_pool).
+  STG 풀은 그대로 — 사용자 "dp loss에만 적용해". 목적 · 예상 [사용자 11-03]: "robot action도 똑같이 잘 안배울 필요는
+  없는데, 이런 차이를 STG가 만들어줄 수 있다고 생각하거든. 그래서 라운드가 증가할수록 더 성능이 상승할거 같다".
+  우선 seed 0 (사용자 "seed 는 우선 0으로 비교하자"). 배경: 자율 rollout counterfactual(~/claude/autoroll)에서 STG 가
+  실패로 이끈 구간을 못 갈랐고, R1 의 무개입 robot 은 Δ≈1 이라 STG 가 가를 거리가 없었다 — 갈릴 거리가 있는 곳에 넣는다.
 """
 
 import json
@@ -66,9 +75,12 @@ from omegaconf import DictConfig, OmegaConf
 from manibot.datasets.joint_stg import (
     JointBatchSampler,
     JointStgDataset,
+    StgBatchSampler,
     chunk_rates,
+    intv_robot_pool,
     linear_weights,
     round_pools,
+    sirius_stg_weights,
     sirius_weights,
     stg_pool,
     stg_val_episodes,
@@ -160,23 +172,30 @@ def round_weights(cfg, base, edi):
     if len(sc["d"]) != len(base) or not np.array_equal(sc["episode_ends"], edi["to"]):
         raise ValueError(f"점수 파일의 프레임·에피소드 구성이 데이터셋과 다르다: {vs.stg_scores}")
     n_demo = int(vs.n_demo_episodes)
-    keep, floor = round_pools(edi, zarr.open(str(cfg.task.dataset_root), "r")["data"]["action_mode"][:], n_demo)
+    mode = zarr.open(str(cfg.task.dataset_root), "r")["data"]["action_mode"][:]
+    keep, floor = round_pools(edi, mode, n_demo)
+    stg_keep = keep                                    # STG 풀은 intv_robot 과 무관하다(사용자 11-03 "dp loss에만")
+    if vs.intv_robot:
+        add, add_intv = intv_robot_pool(edi, mode, n_demo, base.delta_indices[ACTION])
+        keep, floor = keep | add, floor | add_intv
     rate = chunk_rates(sc["d"], edi, base.delta_indices[ACTION], vs.rate, vs.gamma)
     ep = np.repeat(np.arange(len(edi["to"])), edi["to"] - edi["from"])
     kind = np.where(~keep, -1, np.where(ep < n_demo, 0, np.where(floor, 1, 2)))   # -1 제외 · 0 시연 · 1 개입 · 2 robot
-    if vs.weighting not in ("linear", "batch_share", "sirius"):
-        raise ValueError(f"policy.vip_stg.weighting={vs.weighting!r} — linear | batch_share | sirius")
-    weight = sirius_weights(kind) if vs.weighting == "sirius" else linear_weights(rate, kind)
+    if vs.weighting not in ("linear", "batch_share", "sirius", "sirius_stg"):
+        raise ValueError(f"policy.vip_stg.weighting={vs.weighting!r} — linear | batch_share | sirius | sirius_stg")
+    weight = {"sirius": lambda: sirius_weights(kind), "sirius_stg": lambda: sirius_stg_weights(rate, kind)}.get(
+        vs.weighting, lambda: linear_weights(rate, kind))()
     info = {"stg_scores": str(vs.stg_scores), "scored_by": str(sc["checkpoint"]), "rate": str(vs.rate),
-            "gamma": float(vs.gamma), "weighting": str(vs.weighting), "excluded_frames": int((~keep).sum())}
+            "gamma": float(vs.gamma), "weighting": str(vs.weighting), "excluded_frames": int((~keep).sum()),
+            "intv_robot": bool(vs.intv_robot), "stg_excluded_frames": int((~stg_keep).sum())}
     for k, name in enumerate(("demo", "intv", "robot")):
         r, w = rate[kind == k], weight[kind == k]
         info[name] = {"n": int(len(r)), "rate_mean": float(r.mean()) if len(r) else None,
                       "rate_le0": float((r <= 0).mean()) if len(r) else None,
                       "w_mean": float(w.mean()) if len(w) else None, "w_max": float(w.max()) if len(w) else None}
     np.savez(Path(cfg.log_dir) / "round_weights.npz", rate=rate, keep=keep, floor=floor, kind=kind, d=sc["d"],
-             weight=weight)
-    return {"keep": keep, "floor": floor, "rate": rate, "weight": weight, "info": info}
+             weight=weight, stg_keep=stg_keep)
+    return {"keep": keep, "stg_keep": stg_keep, "floor": floor, "rate": rate, "weight": weight, "info": info}
 
 
 def measure_lambda(trainer, steps, every):
@@ -199,7 +218,7 @@ def measure_lambda(trainer, steps, every):
                 bc, stg = sb["bc_mask"].bool(), sb["stg_mask"].bool()
                 bc_loss = policy.diffusion.bc_loss(gc[bc], sb["action"][bc], sb["action_is_pad"][bc])
                 stg_loss = torch.nn.functional.cross_entropy(
-                    policy.diffusion.stg_head(gc[stg]).float(), sb["stg_label"][stg].long())
+                    policy._stg_logits(gc[stg]), sb["stg_label"][stg].long())   # image_only 면 카메라 구간만 (11-25)
             g_bc = torch.autograd.grad(bc_loss, params, retain_graph=True, allow_unused=True)
             g_stg = torch.autograd.grad(stg_loss, params, allow_unused=True)
             norm = lambda gs: float(torch.sqrt(sum((g.float() ** 2).sum() for g in gs if g is not None)))  # noqa: E731
@@ -212,6 +231,102 @@ def measure_lambda(trainer, steps, every):
         trainer.step_counter += 1
     tail = [r["ratio"] for r in rows[len(rows) // 2:]]
     return {"rows": rows, "lambda": float(np.median(tail)), "rule": "median |g_bc|/|g_stg| over the later half"}
+
+
+def load_dp_into(policy, ckpt, device):
+    """일반 DP 체크포인트(policy=diffusion)의 학습 가중치와 **EMA** 를 이 모델에 싣는다 — STG 헤드만 빠진다.
+
+    encoder=resnet18 모델은 인코더·UNet 의 이름·모양이 policy=diffusion 과 같고 다른 것은 stg_head 뿐이다
+    (test_resnet18_encoder_is_base_dp_plus_stg_head). DP 의 EMA shadow_params 는 DP 의 parameters() 순서라,
+    이 모델의 parameters() 에서 헤드를 뺀 순서와 같아야 한다(헤드가 맨 끝) — 다르면 멈춘다."""
+    from safetensors.torch import load_file
+    ckpt = Path(ckpt)
+    missing, unexpected = policy.load_state_dict(load_file(str(ckpt / "model.safetensors")), strict=False)
+    # 일반 DP(헤드 키 없음) 또는 라운드 정책(train_vip_stg, STG 가중 0 이라 헤드 키는 있지만 학습 안 된 값) 둘 다 받는다
+    if unexpected or any(not k.startswith("diffusion.stg_head.") for k in missing):
+        raise ValueError(f"정책 체크포인트 키가 안 맞는다 — 남는 키 {list(unexpected)[:5]} · 빠진 키 {list(missing)[:5]}")
+    shadow = torch.load(ckpt / "training_state.pt", map_location=device, weights_only=False)["ema"]["shadow_params"]
+    head = {id(p) for p in policy.diffusion.stg_head.parameters()}
+    params = list(policy.parameters())
+    body = [p for p in params if id(p) not in head]
+    if params[:len(body)] != body:
+        raise ValueError("STG 헤드가 parameters() 의 끝이 아니다 — EMA 순서를 맞출 수 없다")
+    shadow = shadow[:len(body)] if len(shadow) == len(params) else shadow     # 라운드 정책이면 헤드 몫은 버린다
+    if len(shadow) != len(body) or any(tuple(s_.shape) != tuple(p.shape) for s_, p in zip(shadow, body)):
+        raise ValueError("정책 EMA 와 파라미터가 순서·모양으로 안 맞는다")
+    with torch.no_grad():
+        for s_, p in zip(shadow, body):
+            p.copy_(s_.to(p.device, dtype=p.dtype))
+
+
+def head_only_step(policy, batch, optimizer, clip=1.0):
+    """헤드 한 스텝. 특징은 고정 정책에서 기울기 없이 — 기울기는 헤드 안에서만 흐른다."""
+    with torch.no_grad():
+        gc = policy.diffusion._prepare_global_conditioning(policy._stack_images(batch))
+    loss = torch.nn.functional.cross_entropy(policy._stg_logits(gc), batch["stg_label"].long())
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    gn = torch.nn.utils.clip_grad_norm_(policy.diffusion.stg_head.parameters(), clip)
+    optimizer.step()
+    return float(loss.detach()), float(gn)
+
+
+def train_head_only(cfg, policy, pre, dataset, stg_idx, n_frames, info):
+    """결정 29 (2026-11-27 사용자): STG 는 정책(비전 인코더 + UNet) 학습이 끝난 뒤, 그 정책을 고정하고 헤드만 학습한다.
+
+    사용자: "확실한건 정책을 파괴하지 않으면서 진행하면 좋을거 같은데" · "head는 완료된 비전 인코더를 기준으로 잘 예측하도록
+    학습해야지 그 라운드에서의 학습인거 같아서". 공동 학습(BC + λ·STG)은 ResNet18 에서 인코더 기울기가 끝 무렵 BC : STG =
+    1 : 126 으로 기울고, 전체 clip 에 헤드 기울기(125)가 섞여 정책 갱신까지 줄였다(노션 실행 기록 11-27). 여기서는
+    - 정책 = 일반 DP 체크포인트의 EMA 가중치 그대로(rollout · 채점(score_stg: EMA · eval)과 같은 가중치)
+    - eval 모드(센터 크롭) — 채점 때와 같은 특징. 헤드만 requires_grad · 헤드만 옵티마이저 · 헤드만 clip
+    - λ · warmup 없음(손실이 CE 하나). 길이 = head_epochs x ceil(STG 풀 / stg_batch)
+    저장은 score_stg 가 그대로 읽는 형식: model.safetensors(전체 키) + training_state.pt 의 ema.shadow_params = 지금 가중치."""
+    vs = cfg.policy.vip_stg
+    device = cfg.device
+    load_dp_into(policy, vs.head_only_from, device)
+    head = list(policy.diffusion.stg_head.parameters())
+    for p in policy.parameters():
+        p.requires_grad_(False)
+    for p in head:
+        p.requires_grad_(True)
+    policy.eval()
+    frozen = {k: v.detach().clone() for k, v in policy.state_dict().items() if ".stg_head." not in k}
+
+    sampler = StgBatchSampler(stg_idx, n_frames, vs.stg_batch, seed=cfg.seed)
+    loader = torch.utils.data.DataLoader(dataset, batch_sampler=sampler, num_workers=cfg.train.num_workers,
+                                         pin_memory=True, persistent_workers=cfg.train.num_workers > 0)
+    steps = int(vs.head_epochs) * len(sampler)
+    opt = torch.optim.AdamW(head, lr=cfg.optimizer_lr, weight_decay=cfg.optimizer_weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+    logger.info(f"STG 헤드만: {vs.head_only_from} 고정 · STG 풀 {len(stg_idx)} · {len(sampler)} 배치/epoch x "
+                f"{vs.head_epochs} = {steps} 스텝 · lr {cfg.optimizer_lr}")
+    step, ema_loss = 0, None
+    while step < steps:
+        for batch in loader:
+            kept = {k: batch[k] for k in STG_KEYS if k in batch}
+            b = pre({k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()})
+            b.update({k: v.to(device) for k, v in kept.items()})
+            loss, gn = head_only_step(policy, b, opt)
+            sched.step()
+            step += 1
+            ema_loss = loss if ema_loss is None else 0.98 * ema_loss + 0.02 * loss
+            if step % max(cfg.train.log_freq, 1) == 0 or step == steps:
+                logger.info(f"step:{step} stg_ce:{loss:.4f} (평활 {ema_loss:.4f}) grad_norm:{gn:.3f} "
+                            f"lr:{sched.get_last_lr()[0]:.2e}")
+            if step >= steps:
+                break
+    changed = [k for k, v in policy.state_dict().items() if ".stg_head." not in k and not torch.equal(v, frozen[k])]
+    if changed:
+        raise RuntimeError(f"헤드만 학습했는데 정책 가중치가 바뀌었다: {changed[:5]}")
+    out = Path(cfg.checkpoint_dir) / f"step_{steps:010d}"
+    out.mkdir(parents=True, exist_ok=True)
+    policy.save_pretrained(out)
+    torch.save({"ema": {"shadow_params": [p.detach().clone() for p in policy.parameters()]}, "step": steps,
+                "head_only_from": str(vs.head_only_from)}, out / "training_state.pt")
+    info.update({"head_only_from": str(vs.head_only_from), "head_epochs": int(vs.head_epochs), "head_steps": steps,
+                 "head_final_ce_smoothed": ema_loss})
+    (Path(cfg.log_dir) / "joint_stg_info.json").write_text(json.dumps(info, indent=1, default=str))
+    logger.info(f"저장 {out} · 정책 가중치 변화 0 (확인)")
 
 
 @hydra.main(config_path="../configs", config_name="default_policy", version_base="1.3")
@@ -231,18 +346,20 @@ def main(cfg: DictConfig):
     meta, stats = create_dataset_stats(cfg)
     derive_task_meta(cfg.task, meta)
     policy, pre, post = make_vip_stg_policy(cfg, meta, stats)
-    policy.diffusion.rgb_encoder.load_vip(vs.weights)
+    vip = policy.diffusion.encoder_type == "vip"    # resnet18 은 base DP 처럼 scratch — 싣을 가중치·특징 통계 없음 (결정 25)
+    if vip:
+        policy.diffusion.rgb_encoder.load_vip(vs.weights)
     policy = policy.to(cfg.device)
     n_all = sum(p.numel() for p in policy.parameters())
     n_train = sum(p.numel() for p in policy.parameters() if p.requires_grad)
-    logger.info(f"VIP+STG 정책: 파라미터 {n_all / 1e6:.1f}M · 학습 {n_train / 1e6:.1f}M")
+    logger.info(f"{policy.diffusion.encoder_type}+STG 정책: 파라미터 {n_all / 1e6:.1f}M · 학습 {n_train / 1e6:.1f}M")
 
     base = create_dataset(policy, cfg)
     edi = {k: np.asarray(v) for k, v in base.episode_data_index.items()}
     rnd = round_weights(cfg, base, edi) if vs.get("stg_scores") else None
     # 특징 통계는 학습에 쓰는 프레임으로 — 라운드면 풀 밖(개입 전 robot) 프레임을 뺀다
     feat = fit_feature_stats(
-        policy, base if rnd is None else torch.utils.data.Subset(base, np.flatnonzero(rnd["keep"])), pre, cfg)
+        policy, base if rnd is None else torch.utils.data.Subset(base, np.flatnonzero(rnd["keep"])), pre, cfg) if vip else None
 
     # BC 풀 = 기존 base 와 같은 샘플(create_dataloader 의 drop_n_last_frames 규칙)
     drop_last = cfg.policy.get("drop_n_last_frames",
@@ -254,10 +371,10 @@ def main(cfg: DictConfig):
     labels = steps_to_go(edi)
     if rnd is not None:
         bc_idx = np.asarray(bc_idx)                      # EpisodeAwareSampler.indices 는 list
-        bc_idx, stg_idx = bc_idx[rnd["keep"][bc_idx]], stg_idx[rnd["keep"][stg_idx]]
+        bc_idx, stg_idx = bc_idx[rnd["keep"][bc_idx]], stg_idx[rnd["stg_keep"][stg_idx]]
     if rnd is None:
         bc_extra = {}
-    elif vs.weighting in ("linear", "sirius"):      # 둘 다 미리 계산한 샘플 가중을 (1/B)Σ w·l 로
+    elif vs.weighting in ("linear", "sirius", "sirius_stg"):      # 모두 미리 계산한 샘플 가중을 (1/B)Σ w·l 로
         bc_extra = {"bc_weight": rnd["weight"]}
     else:
         bc_extra = {"bc_rate": rnd["rate"], "bc_floor": rnd["floor"]}
@@ -275,6 +392,10 @@ def main(cfg: DictConfig):
     eval_env_factory = None
     if cfg.val.val_online_freq > 0 and is_sim_task(cfg.task):
         eval_env_factory = lambda: make_eval_env(cfg.task)  # noqa: E731
+
+    if vs.get("head_only_from"):
+        train_head_only(cfg, policy, pre, dataset, stg_idx, len(base), info)
+        return
 
     if vs.measure_lambda:
         trainer = VipStgTrainer(cfg, policy, device=cfg.device, train_dataloader=loader,

@@ -21,7 +21,9 @@ glide 같은 임시방편이 붙었다. 그 흔들림이 그대로 시연에 남
     정중앙에 온다.  이 자세가 동시에 개폐축을 손잡이 폭에 맞춘다.  `_grasp_frame` 참조.
   - 성공 판정은 너트 **body 원점** 기준이고 peg1 은 yaw 0 이다. 사각 구멍이라 너트 yaw 를
     90° 배수로 맞춰야 들어간다 (최대 45° 만 굴리면 된다).
-  - 놓고 **4.24 cm 이상 물러나야** 성공으로 친다 (`_check_success` 의 r_reach < 0.6).
+  - 성공 판정의 r_reach < 0.6 = 손끝이 너트 **원점**에서 4.24 cm 밖. ⚠ [정정 2026-11-27] 예전 설명 "놓고 4.24 cm
+    이상 물러나야" 는 틀렸다 — 손잡이에서 너트 원점까지 5.40 cm 라 쥔 채로도 찬다 [시뮬 실측]. 남은 조건은 너트
+    원점이 봉 수평 3 cm 안 · 테이블 + 5 cm 아래 (`NutAssembly.on_peg`).
 
 ⚠ `hard_reset=True` 라 리셋마다 `env.sim` 객체가 교체된다. 절대 캐시하지 말 것.
 """
@@ -30,7 +32,7 @@ import numpy as np
 from robosuite.utils.transform_utils import axisangle2quat, mat2quat, quat2axisangle, quat2mat
 
 from manibot.envs.ik import frame, roll, rot_z
-from manibot.envs.scripted_expert import ScriptedExpert, fit_T, qeval, quintic, rvec
+from manibot.envs.scripted_expert import ScriptedExpert, SmoothExpert, fit_T, qeval, quintic, rvec
 
 # ── 기하 ────────────────────────────────────────────────────────────────────
 PRE = 0.075         # 손잡이 위 대기 높이 [m].  0.09 에서 낮췄다 — 같은 스텝으로 내려오면
@@ -770,4 +772,266 @@ class SquareScriptedExpert(ScriptedExpert):
         p, Rc = self.eef()
         tgt = np.r_[p[:2] + (g._peg()[:2] - g._nut()[0][:2]), g._peg_top() - ENGAGE - 0.02 + self.off[2]]
         self.set(self.segments(p, Rc, [(tgt, Rc, C_V_INS)], 1), n, "insert")
+
+
+# ══ 개입용 2: 시연처럼 — 상태로 단계 고르기 · 저크 연속 기준 궤적 [사용자 2026-11-27] ══════════════════════
+# 단계 (사용자 11-27): "처음 시작할 때 그리퍼가 손잡이 위쪽에 위치하고 정렬되어서 내려가면 바로 집을 수 있게 ...
+#   집어서 들어올리고, 홀 위쪽으로 사각 구멍이 위치하고 정렬되어야 해. 그리고 내리면 task 완료".
+#   성공 판정 = 너트 원점이 봉 수평 3 cm 안 · 테이블 + 5 cm 아래 · 손끝이 너트 원점에서 4.24 cm 밖 — 손잡이에서
+#   너트 원점까지 5.40 cm 라 쥔 채로도 세 번째가 찬다 [시뮬 실측 11-27]. 위 모듈 docstring 의 "놓고 4.24 cm 물러나야"
+#   는 틀린 설명이다. 시연은 너트가 봉 꼭대기 3 cm 아래로 들어간 뒤 놓고, 너트가 떨어져 10~18 스텝 뒤 끝난다.
+# 회복 (사용자 11-27 "회복도 진행하려면"): 단계를 순서로 밟지 않고 **지금 상태로** 고른다(`_decide`) — 물었나 ·
+#   봉에 끼워졌나 · 그리퍼가 닫혔나. 놓침 · 파지 실패 · 봉에 걸림은 해당 단계로 돌아가고, 종류별로 MAX_TRIES 를
+#   넘으면 aborted. 개입 시작도 같은 판정으로 시작 단계를 고른다.
+# 숫자 = PH50 시연 50 판 중앙값 [~/claude/r18_rounds/demo_stages.py 11-27]. [내 선택] 은 시연에서 못 잰 값.
+Z_UP = np.array([0.0, 0.0, 1.0])
+OVER_DZ = 0.020         # 손잡이 위 정렬점 = 파지점 2 cm 위 [11-27 t1 2.5 cm · t3 1.5 · t4 1.0 → 1 cm 에서 감속 거리가 모자라 급정지(t5a)]
+V_OVER = 0.003          # 그 점을 지나는 하강 속도 [m/step] (시연: 닫기 전 10 스텝 평균 2.3 mm/step · 닫는 순간 0.5)
+A_GRASP = 0.0006        # 파지점까지 마지막 구간의 가속도 상한 [m/step²] — 전체 상한(2.5 mm/step²)이면 2~3 스텝 만에 섰다(t5a: 3.7 -> 0.7 -> 0.3).
+                        # 시연은 약 10 스텝에 걸쳐 줄인다(닫기 기준 −10 → 0: 3.6 → 1.3 mm/step)
+S_GRASP_DZ = 0.0005     # 파지점 = 손잡이 site 0.5 mm 아래. 기존 GRASP_DZ(5 mm) 는 손끝이 테이블에 막혀 −1.0~−1.1 mm 에서 섰다 —
+                        # 3 mm/step 로 내려오다 급정지하고 기준은 계속 아래를 눌렀다 [11-27 시뮬 t4b demo_0·2·5]. 닿는 높이보다 위에서 부드럽게 선다
+LIFT_NUT = 0.052        # 옮기는 중 너트 원점의 최고 높이 = 봉 꼭대기 + 5.2 cm (시연 5.18 cm)
+V_UP_PASS = 0.008       # 들기 경유점을 **수평으로** 지나는 빠르기 [m/step] [내 선택] — 위로 비스듬히 지나면 그 점을 넘어
+                        # 더 올라갔다(너트 최고 높이 7.2 cm, 시연 5.2 — t3)
+UP_FRAC = 0.35          # 들기 경유점의 수평 위치 = 손 -> 봉 위 정렬점의 35% [내 선택]
+NEAR_PEG = 0.08         # 너트가 봉에서 이보다 가까우면 들기 경유점을 수직 위로 둔다(봉 옆면에 끌리지 않게) [내 선택]
+OVER_PEG_NUT = 0.025    # 봉 위 정렬점 = 너트 원점이 꼭대기 2.5 cm 위 (너트 두께 2 cm -> 바닥이 1.5 cm 위) [내 선택]
+V_LOWER = 0.003         # 봉 위 정렬점을 지나는 하강 속도이자 내리기 구간 속도 상한 [m/step] (시연은 놓는 순간 2.5~2.9 mm/step).
+                        # t1 0.003(끝점 4.5 cm) = 49 스텝 · t3 0.005(상한 없음) = 14 스텝 · 놓는 높이 −3.5 cm (시연 21.5 스텝 · −3.1)
+RELEASE_DEPTH = 0.031   # 너트 원점이 꼭대기 3.1 cm 아래로 들어오면 놓는다 (시연 3.13 cm)
+LOWER_END = 0.07        # 내리기 끝점 = 꼭대기 7 cm 아래 — 놓기(3.1 cm)는 그 전, 내려가는 중에 일어난다(시연도 2.5 mm/step 로 움직이며 놓음).
+                        # 4.5 cm 면 놓는 순간 이미 서는 중이라 느렸다 [11-27 t1]. 여기까지 와도 안 들어갔으면 걸린 것
+ENGAGE_XY = 0.012       # 너트-봉 수평 거리가 이 안이고 꼭대기보다 낮으면 끼워진 것 (시연 놓는 순간 7.3 mm · 90% 9.9 mm)
+RETREAT_UP = 0.03       # 놓은 뒤 천천히(V_LOWER) 들어 올리는 높이 — 성공 판정 전에 서지 않게 넉넉히 (시연: 놓고 끝까지 +0.7 cm ·
+                        # 2.9 mm/step 로 계속 움직임. 1 cm 면 다 올라가 멈춘 채 너트를 기다려 멈춤이 하나 더 생겼다 — t3)
+CHECK_EVERY = 3         # 목표(물체 위치)를 다시 재는 주기 [step]
+RETARGET_POS, RETARGET_ROT = 0.002, np.radians(2.0)   # 이보다 작은 목표 변화는 고치지 않는다 (회전 1° 는 손끝 자세 측정 흔들림에도 걸렸다, 11-27 t2)
+MAX_TRIES = 3           # 실패 종류별 재시도 상한 (파지 · 놓침 · 걸림 · 놓은 뒤 빠짐)
+S_GRIP_BUDGET = 30      # 그리퍼가 다 여닫히기를 기다리는 상한 [step]
+GRIP_CONTACT = 0.034    # 개구가 이보다 작으면 손가락이 손잡이(폭 31.8 mm)에 닿았다 — 바로 든다 (시연: 닫기 9 스텝 뒤 닿고 13 스텝 뒤 5 mm 듦)
+S_WAIT = 40             # 놓은 뒤 너트가 내려가기를 기다리는 스텝
+# 상한 — 처음부터 끝까지 길이가 시연 평균(149)에 오도록 TIME_SCALE 하나로 맞춘다 (s 배 = 속도 s · 가속도 s² · 저크 s³).
+TIME_SCALE = 1.0
+LIM_POS0 = (0.017, 0.0025, 0.0006)        # [m/step · /step² · /step³] (시연 최고속 16.6 mm/step) — t1(0.015·0.0015·0.0003) 은 길이 230
+LIM_ROT0 = (np.radians(2.5), np.radians(0.4), np.radians(0.1))   # [rad/step ...] (시연 회전 90% 1.83°/step) — 4° 면 길이 중앙 131~132 (t10)
+
+
+class SquareSmoothExpert(SmoothExpert):
+    """square 에서 **언제 어떤 경유점을 만드나** — 움직이는 방식은 `scripted_expert.SmoothExpert`.
+
+    단계: pick(손잡이 위 정렬점을 지나 파지점에 멈춤) -> close -> transport(들기 -> 봉 위 정렬점을 지나 내리기,
+    너트가 꼭대기 3.1 cm 아래로 들어오면) -> release(열고 1 cm 들기). 실패하면 reopen -> pick, 걸리면 transport 다시.
+    목표는 CHECK_EVERY 스텝마다 지금 물체 위치로 다시 재고, 바뀌었으면 미래 궤적만 고친다(`_retarget`).
+    """
+
+    def __init__(self, env, jitter=False, time_scale=TIME_SCALE, **_):
+        s = float(time_scale)
+        super().__init__(env, lim_pos=(LIM_POS0[0] * s, LIM_POS0[1] * s ** 2, LIM_POS0[2] * s ** 3),
+                         lim_rot=(LIM_ROT0[0] * s, LIM_ROT0[1] * s ** 2, LIM_ROT0[2] * s ** 3), grip_eps=GRIP_EPS)
+        self.geo = SquareExpert(env, jitter=False, continuous=True)     # 기하·판정 함수만 쓴다
+        self.fails = dict(grasp=0, drop=0, insert=0, place=0)
+        self.R_grasp = None
+        self.target_yaw = None
+        self.t_check = self.t_phase = 0
+
+    # ── 상태 판정 ──
+    def _closed(self):
+        q = self.gripper_q()
+        return q[0] - q[1] < 0.05
+
+    def _opened(self):
+        q = self.gripper_q()
+        return q[0] - q[1] > 0.07
+
+    def _engaged(self):
+        g = self.geo
+        nut = g._nut()[0]
+        return bool(np.linalg.norm(nut[:2] - g._peg()[:2]) < ENGAGE_XY and nut[2] < g._peg_top())
+
+    def _deep(self):
+        return self._engaged() and self.geo._nut()[0][2] <= self.geo._peg_top() - RELEASE_DEPTH
+
+    def _fail(self, kind, n):
+        self.fails[kind] += 1
+        if self.fails[kind] > MAX_TRIES:
+            self.aborted = True
+            self.stay(n, f"aborted_{kind}", self.grip, steps=0)     # 궤적 끝을 넘으면 마지막 점에 머문다
+            return True
+        return False
+
+    # ── 단계 고르기 ──
+    def start(self, n):
+        self._decide(n)
+
+    def _decide(self, n):
+        """지금 상태로 할 단계를 고른다 — 개입 시작 · 놓친 뒤 · 놓은 뒤 모두 같은 규칙."""
+        g = self.geo
+        p = g._eef()[0]
+        h = g._handle()
+        if g.holding():
+            (self._release if self._deep() else self._transport)(n)
+        elif self._engaged():
+            self._release(n)              # 이미 봉에 걸려 있다 — 열고 비켜 준다
+        elif self._closed() and np.linalg.norm(p[:2] - h[:2]) < 0.06 and p[2] < h[2] + CLEAR_DZ + 0.02:
+            self._reopen(n)               # 닫힌 손가락이 너트 가까이 — 그 자리에서 열며 든다
+        else:
+            self._pick(n)                 # 멀리 있으면 다가가며 연다 (처음 자세는 개구 0.042 라 '닫힘' 으로 읽힌다)
+
+    def update(self, n):
+        if self.aborted:
+            return
+        if self.env._check_success():
+            self.done = True
+            return
+        g, ph = self.geo, self.phase
+        if ph == "pick":
+            if self.motion_done(n):
+                self._close(n)
+            else:
+                self._retarget(n, self._pick_wps)
+        elif ph == "close":
+            q = self.gripper_q()
+            if q[0] - q[1] < GRIP_CONTACT or self.grip_done() or n - self.t_phase >= S_GRIP_BUDGET:
+                if g.holding():
+                    self._transport(n)
+                elif not self._fail("grasp", n):
+                    self._reopen(n)
+        elif ph == "reopen":
+            if self.motion_done(n) and (self._opened() or n - self.t_phase >= S_GRIP_BUDGET):
+                self._pick(n)
+        elif ph == "transport":
+            if not g.holding():
+                if self._engaged():
+                    self._release(n)
+                elif not self._fail("drop", n):
+                    self._reopen(n)
+            elif self._deep():
+                self._release(n)
+            elif self.motion_done(n):     # 끝점까지 내렸는데 안 들어갔다(걸림) — 다시 들어 정렬부터
+                if not self._fail("insert", n):
+                    self._transport(n)
+            else:
+                self._retarget(n, self._transport_wps)
+        elif ph == "release":
+            if self.motion_done(n) and n - self.t_phase >= S_WAIT and not self._engaged():
+                if not self._fail("place", n):
+                    self._decide(n)
+
+    # ── 단계별 경유점 ──
+    def _pick(self, n):
+        self.R_grasp = None
+        wps = self._pick_wps(n, first=True)
+        self.R_grasp = wps[-1]["R"]
+        self.go(n, wps, "pick", -1.0)
+        self.t_check = n
+
+    def _pick_wps(self, n, first=False):
+        """손잡이 위 정렬점(지나감) -> 파지점(멈춤). 손이 낮고 멀면 먼저 그 자리에서 천천히 든다(clear)."""
+        g = self.geo
+        R = g._grasp_frame()
+        if self.R_grasp is not None:      # 다시 잴 때 180° 반대쪽 해로 바뀌지 않게 처음 고른 쪽에 붙인다
+            flip = roll(R, np.pi)
+            R = R if _rot_dist(R, self.R_grasp) <= _rot_dist(flip, self.R_grasp) else flip
+        h = g._handle()
+        u = g._nut()[0] - h
+        u[2] = 0.0
+        u /= np.linalg.norm(u)
+        grasp = h + u * GRAB_OUT - Z_UP * S_GRASP_DZ
+        wps = [dict(name="over", p=grasp + Z_UP * OVER_DZ, R=R, v=-Z_UP * V_OVER),
+               dict(name="grasp", p=grasp, R=R, amax=A_GRASP)]
+        if first:
+            p0 = self.ref(n)["P"]
+            if np.linalg.norm(p0[:2] - grasp[:2]) > OVER_XY and p0[2] < h[2] + CLEAR_DZ:
+                wps.insert(0, dict(name="clear", p=np.r_[p0[:2], h[2] + CLEAR_DZ], v=C_V_LIFT, vmax=C_V_LIFT))
+        return wps
+
+    def _close(self, n):
+        """닫는 동안은 **실제 자세**에 머문다 — 기준(몇 mm 아래)을 계속 겨냥하면 손끝이 테이블을 눌러 손가락이 안
+        닫힌다 [11-27 시뮬: demo_0 · demo_1 개구 0.079 그대로 30 스텝, 손끝이 기준보다 4 mm 위에 막힘 ·
+        10-03 SquareScriptedExpert.hold 와 같은 현상]. 멈춰 있을 때라 기준을 옮겨도 행동은 0 이다."""
+        p, R = self.eef()
+        self.set_rest(p, R)
+        self.stay(n, "close", 1.0, steps=S_GRIP_BUDGET)
+        self.grip_reset()
+        self.t_phase = n
+
+    def _reopen(self, n):
+        """열면서 손잡이 위 CLEAR_DZ 까지 든다 — 움직이던 중이면 그 방향으로 서는 점 위로."""
+        s = self.ref(n)
+        sp = float(np.linalg.norm(s["V"]))
+        stop = s["P"] + s["V"] * max(self.t_min, 1.5 * sp / self.lim_pos[1]) / 2.0
+        z = max(stop[2], self.geo._handle()[2] + CLEAR_DZ)
+        self.go(n, [dict(name="up", p=np.r_[stop[:2], z], vmax=C_V_LIFT)], "reopen", -1.0)
+        self.grip_reset()
+        self.t_phase = n
+
+    def _transport(self, n):
+        """손목 회전은 **부호까지** 들고 간다(turn_left, 감김 포함). 180° 근처에서 '짧은 쪽' 으로 다시 재면 방향이
+        뒤집혀 joint7 한계에 걸렸다 [11-27 시뮬 demo_6: 시작 joint7 165° · 필요한 회전 −179° → 추종 오차 226 mm · 놓침]."""
+        g = self.geo
+        self.turn_left = g._choose_yaw()
+        self.yaw_prev = _yaw(g._nut()[1])
+        self.go(n, self._transport_wps(n, first=True), "transport", 1.0)
+        self.t_check = n
+
+    def _turn_progress(self):
+        """다시 잴 때마다 너트가 돈 만큼(감김을 풀어 누적) 남은 회전에서 뺀다."""
+        y = _yaw(self.geo._nut()[1])
+        self.turn_left -= (y - self.yaw_prev + np.pi) % (2 * np.pi) - np.pi
+        self.yaw_prev = y
+
+    def _transport_wps(self, n, first=False):
+        """들기(지나감) -> 봉 위 정렬점(지나며 내려감) -> 꼭대기 아래 끝점. 손끝 목표는 지금 손-너트 관계로 정한다."""
+        g = self.geo
+        if not first:
+            self._turn_progress()
+        nut, _ = g._nut()
+        peg, top = g._peg(), g._peg_top()
+        p, Rc = g._eef()
+        turn = self.turn_left
+        o = rot_z(turn)[:2, :2] @ (nut - p)[:2]          # 손목을 turn 만큼 돌린 뒤의 손 -> 너트 수평 오프셋
+        xy = peg[:2] - o
+        dz = p[2] - nut[2]
+        R_end = rot_z(turn) @ Rc
+        low = dict(name="low", p=np.r_[xy, top - LOWER_END + dz], R=R_end, vmax=V_LOWER)
+        if self._engaged():
+            return [low]
+        wps = [dict(name="over", p=np.r_[xy, top + OVER_PEG_NUT + dz], R=R_end, v=-Z_UP * V_LOWER), low]
+        if first and (nut[2] < top + OVER_PEG_NUT or abs(turn) > np.pi / 2):
+            s = self.ref(n)["P"]
+            near = np.linalg.norm(nut[:2] - peg[:2]) < NEAR_PEG
+            up_xy = s[:2] if near else s[:2] + UP_FRAC * (xy - s[:2])
+            # 회전을 반씩 — 한 구간 회전이 180° 를 안 넘어야 '짧은 쪽' 계산이 방향을 안 바꾼다
+            h = xy - up_xy
+            hv = np.r_[h / max(np.linalg.norm(h), 1e-9) * V_UP_PASS, 0.0] if np.linalg.norm(h) > 1e-3 else None
+            wps.insert(0, dict(name="up", p=np.r_[up_xy, max(top + LIFT_NUT + dz, s[2])],
+                               R=rot_z(turn / 2) @ Rc, v=hv))
+        return wps
+
+    def _release(self, n):
+        s = self.ref(n)
+        self.go(n, [dict(name="retreat", p=s["P"] + Z_UP * RETREAT_UP, vmax=V_LOWER)], "release", -1.0, hold=S_WAIT)
+        self.t_phase = n
+
+    def _retarget(self, n, builder):
+        """목표를 지금 물체 위치로 다시 재고, 남은 경유점이 바뀌었으면 **미래 궤적만** 고친다.
+        다시 잴 때 없는 경유점(처음에만 넣는 clear·up = 모양만 잡는 점)은 처음 값을 그대로 두고, 지금 그 점으로 가는
+        중이면 그 구간은 손대지 않고 그 뒤부터 잇는다(`go(keep=...)`)."""
+        if n - self.t_check < CHECK_EVERY or not self.wps:
+            return
+        self.t_check = n
+        k = self.seg_index(n)
+        rest = self.wps[k:]
+        new = {w["name"]: w for w in builder(n)}
+        shaping = rest[0]["name"] not in new
+        cand = [dict(new.get(w["name"], w)) for w in rest[1:]] if shaping else \
+            [dict(new.get(w["name"], w)) for w in rest]
+        old = rest[1:] if shaping else rest
+        changed = any(
+            np.linalg.norm(np.asarray(a["p"]) - np.asarray(b["p"])) > RETARGET_POS
+            or (a.get("R") is not None and b.get("R") is not None and _rot_dist(a["R"], b["R"]) > RETARGET_ROT)
+            for a, b in zip(cand, old))
+        if changed and cand:
+            self.go(n, cand, self.phase, self.grip, keep=(self.seg_end[k], rest[0]) if shaping else None)
 

@@ -159,6 +159,8 @@ finetune:
   sirius_drop_preintv_min_intv: null   # loss=bc. 개입 칸이 있는 청크(PI→I)는 preintv 가 이 칸 수 이상이면 뺀다.
                                 # null 인 쪽은 빼지 않는다. sirius_drop_preintv_min·asym 과 함께 쓰지 않는다 (2026-11-10 사용자)
   sirius_preintv_len: 15        # loss=bc 의 PI 제외 전용. 개입 직전 몇 프레임을 preintv 로 볼지 (15 = SIRIUS, 40 = 2초 @20Hz)
+  sample_filter: null           # loss=bc·sirius. hgdagger = 16칸이 전부 demo·전부 intv 인 청크만 · rac = 거기에 개입 없는
+                                # 배포 에피소드 전부. PI 제외 문턱과 함께 쓰지 않는다 (2026-11-11 사용자, KRoC 실험 2 비교군)
   sirius_chunk_label: first     # loss=sirius. first = 첫 칸 라벨로 센다(8차까지) · majority = 16칸 과반
                                 # (동률이면 preintv 아닌 쪽), 청크 하나에 가중 하나. majority 는 +policy.drop_n_last_frames=0
   sirius_p_star_auto: null      # loss=sirius. 주면 robot+preintv 를 한 클래스로 합쳐 목표 몫을 이 값으로 (④ 재학습)

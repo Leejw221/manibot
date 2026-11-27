@@ -345,6 +345,39 @@ class PolicyTrainer:
                 logger.info(f"preintv {k_drop}칸 이상{' + 개입 없는 PI 청크' if asym else ''} 샘플 제외: "
                             f"{before} -> {len(sampler.indices)}")
 
+        # 사람 행동만 배우는 기존 방식을 같은 데이터에서 재현한다 (사용자 2026-11-11, KRoC 실험 2 비교군).
+        #   hgdagger — 16칸이 전부 demo 이거나 전부 intv 인 청크만 (HG-DAgger Eq.2: 전문가 제어 라벨만)
+        #   rac      — 위 + 개입 없는 배포 에피소드의 청크 전부 (RaC Alg.1: 개입이 없으면 궤적 전체,
+        #              있으면 사람 구간만. 원문은 개입 없이 성공한 궤적만 넣는다 — R1 배포는 44/44 성공)
+        # 가중(P)은 위 PI 제외처럼 전체 데이터 기준 그대로 — 넣지 않는 것 말고는 SIRIUS run 과 같게.
+        sample_filter = ft.get("sample_filter")
+        if sample_filter:
+            from manibot.losses.sirius import LABELS, SiriusLoss, action_windows, frame_labels
+            if sample_filter not in ("hgdagger", "rac"):
+                raise ValueError(f"sample_filter 는 hgdagger | rac: {sample_filter}")
+            if k_drop or by_side:
+                raise ValueError("sample_filter 는 PI 제외 문턱과 함께 쓰지 않는다")
+            fl, ep = frame_labels(config.task.dataset_root, int(config.finetune.n_demo_episodes))
+            if isinstance(self.loss_fn, SiriusLoss):
+                lab = self.loss_fn.lab
+            elif self.loss_fn is None:
+                lab = fl[action_windows(train_dataloader.dataset, ep)]
+            else:
+                raise ValueError("sample_filter 는 loss=bc | sirius 전용")
+            keep = (lab == LABELS["demo"]).all(1) | (lab == LABELS["intv"]).all(1)
+            if sample_filter == "rac":
+                intervened = np.isin(ep, ep[fl == LABELS["intv"]])
+                keep |= (fl != LABELS["demo"]) & ~intervened
+            sampler = train_dataloader.sampler
+            before = len(sampler.indices)
+            sampler.indices = [i for i in sampler.indices if keep[i]]
+            kept = np.zeros(len(keep), dtype=bool)
+            kept[sampler.indices] = True
+            logger.info(f"sample_filter={sample_filter} — 남은 샘플 {before} -> {len(sampler.indices)} "
+                        f"(demo {int((kept & (lab == LABELS['demo']).all(1)).sum())} · "
+                        f"intv {int((kept & (lab == LABELS['intv']).all(1)).sum())} · "
+                        f"robot {int((kept & (lab == LABELS['robot']).all(1)).sum())})")
+
         # 고정 probe — 새 데이터를 배우는 동안 기존 적합을 얼마나 잃는지 곡선으로 본다 (freq 0 이면 끔).
         self.probe = None
         if config.get("probe", {}).get("freq", 0) > 0:

@@ -14,9 +14,11 @@ import torch.nn.functional as F
 from hydra import compose, initialize_config_dir
 
 from manibot.datasets.joint_stg import (
+    sirius_stg_weights,
     JointBatchSampler,
     JointStgDataset,
     chunk_rates,
+    intv_robot_pool,
     linear_weights,
     round_pools,
     sirius_weights,
@@ -120,6 +122,21 @@ def test_round_pools_rules():
         round_pools(edi, np.where(np.arange(14) == 6, 2, mode), n_demo=1)
 
 
+def test_intv_robot_pool_majority():
+    # 시연 4 · 개입 에피소드(robot 40 -> 개입 20, 개입 시점 o = 40) · 무개입 robot 4. 창 t-1..t+14, 개입 직전 15 = preintv.
+    # 손 계산: preintv 칸 수 = t<=o-15 이면 t-o+30, 아니면 o-t+1 · 과반(동률은 preintv 아님)
+    #   t 0..18 (o-22 까지) robot 과반 -> 더함 · t 19..32 (o-21..o-8) preintv 과반 -> 버림 · t 33..39 (o-7..o-1) 개입 과반
+    edi = {"from": np.array([0, 4, 64]), "to": np.array([4, 64, 68])}
+    mode = np.array([0] * 4 + [0] * 40 + [1] * 20 + [0] * 4)
+    add, add_intv = intv_robot_pool(edi, mode, n_demo=1, delta=np.arange(-1, 15))
+    local = np.arange(60)
+    assert add[4:64].tolist() == ((local <= 18) | ((local >= 33) & (local < 40))).tolist()
+    assert add_intv[4:64].tolist() == ((local >= 33) & (local < 40)).tolist()
+    assert not add[:4].any() and not add[64:].any()           # 시연·무개입 에피소드는 round_pools 몫
+    keep, _ = round_pools(edi, mode, n_demo=1)
+    assert not (add & keep).any()                             # 개입 시점 이후는 이미 풀에 있다 — 겹치지 않는다
+
+
 def test_batch_shares_floor_without_renormalizing():
     share, info = batch_shares(torch.tensor([2.0, 1.0, 0.5, -1.0]), torch.tensor([True, False, True, False]))
     # v = [2, 1, 0.5, 0] / 3.5 -> 시연·개입 몫 하한 1/4, robot 음수 -> 0, 다시 나누지 않는다
@@ -151,6 +168,19 @@ def test_sirius_weights_rule():
     assert sirius_weights(kind).tolist() == pytest.approx([0, 1, 1, 1, 4.5, 0.3, 0.3, 0.3, 0.3, 0.3])
     # 시연이 풀의 절반을 넘으면 robot 몫이 음수 -> 0 (R1 풀의 실제 상황)
     assert sirius_weights(np.array([0, 0, 0, 1, 2])).tolist() == pytest.approx([1, 1, 1, 2.5, 0])
+
+
+def test_sirius_stg_weights_rule():
+    """결정 26 손 계산: 시연 3 · 개입 1 · robot 4 -> P = 0.375 · 0.125 · 0.5 -> 시연 1 · 개입 4 · w_robot (0.5-0.375)/0.5 = 0.25.
+    robot Δ [2, 0, -1, 1] -> s [2, 0, 0, 1] · mean 0.75 -> [2/3, 0, 0, 1/3] (합 1 = 0.25 x 4, SIRIUS 와 같은 robot 몫). 제외는 0."""
+    kind = np.array([0, 0, 0, 1, 2, 2, 2, 2, -1])
+    rate = np.array([0.5, 1.0, 3.0, -2.0, 2.0, 0.0, -1.0, 1.0, 5.0])
+    w = sirius_stg_weights(rate, kind)
+    np.testing.assert_allclose(w, [1, 1, 1, 4, 2 / 3, 0, 0, 1 / 3, 0])
+    assert np.isclose(w[kind == 2].sum(), sirius_weights(kind)[kind == 2].sum())
+    np.testing.assert_allclose(sirius_stg_weights(np.zeros(9), kind)[kind == 2], 0.0)       # s 가 모두 0 -> robot 0
+    k1 = np.array([0, 0, 0, 0, 1, 2, 2, 2])                                                    # P(demo) 0.5 -> robot 몫 0 (R1 처럼)
+    np.testing.assert_allclose(sirius_stg_weights(np.ones(8), k1), sirius_weights(k1))
 
 
 def test_joint_dataset_carries_round_rate():
@@ -214,9 +244,10 @@ def test_encoder_freeze_bn_and_optimizer_groups(built):
     in_opt = {id(p) for g in opt.param_groups for p in g["params"]}
     assert all(id(p) not in in_opt for p in conv.parameters() if not p.requires_grad)
     assert {id(p) for p in policy.parameters() if p.requires_grad} == in_opt
-    # 조건 차원 = (상태 9 + 카메라 2 x 1024) x 관측 2
-    assert policy.diffusion.stg_head.in_features == (9 + 2 * 1024) * 2
-    assert policy.diffusion.stg_head.out_features == 512 and policy.diffusion.stg_head.bias is None
+    # 헤드(11-25, 희민 e180fad) = MLP 256-256, 입력은 프레임마다 카메라 특징만 = 카메라 2 x 1024 x 관측 2
+    head = policy.diffusion.stg_head
+    assert head[0].in_features == 2 * 1024 * 2 and [m.out_features for m in head if hasattr(m, "out_features")] == [256, 256, 512]
+    assert head[-1].bias is None
 
 
 def test_joint_loss_routes_rows_and_gradients(built):
@@ -232,7 +263,7 @@ def test_joint_loss_routes_rows_and_gradients(built):
     with torch.no_grad():
         sb = policy._stack_images(batch)
         gc = policy.diffusion._prepare_global_conditioning(sb)
-        ce = F.cross_entropy(policy.diffusion.stg_head(gc[2:]).float(), batch["stg_label"][2:])
+        ce = F.cross_entropy(policy._stg_logits(gc[2:]), batch["stg_label"][2:])
         p = policy.stg_distribution(batch)
     assert p.shape == (4, 512) and torch.allclose(p.sum(-1), torch.ones(4))
     assert float(ce) > 0
@@ -242,13 +273,13 @@ def test_joint_loss_routes_rows_and_gradients(built):
     loss.backward()
     conv = policy.diffusion.rgb_encoder.convnet
     assert conv.layer1[0].conv1.weight.grad is None and conv.layer3[0].conv1.weight.grad is not None
-    assert policy.diffusion.stg_head.weight.grad.abs().sum() > 0
+    assert policy.diffusion.stg_head[-1].weight.grad.abs().sum() > 0
     # stg_weight = 0 이면 STG 헤드에 그래디언트가 안 간다 (warmup 시작)
     policy.zero_grad()
     policy.stg_weight = 0.0
     loss, _ = policy(batch)
     loss.backward()
-    g = policy.diffusion.stg_head.weight.grad
+    g = policy.diffusion.stg_head[-1].weight.grad
     assert g is None or float(g.abs().sum()) == 0.0
 
 
@@ -327,3 +358,141 @@ def test_grad_checkpoint_gives_same_features_and_grads(built):
     enc.grad_checkpoint = False
     assert torch.allclose(outs[0][0], outs[1][0], atol=1e-5)
     assert torch.allclose(outs[0][1], outs[1][1], atol=1e-5)
+
+
+def test_stg_head_image_only_slice_and_legacy_keys():
+    """image_only 헤드는 프레임마다 state 9 를 뺀 카메라 구간만 읽고, 키가 없는 예전 설정은 예전 선형 헤드다 (11-25)."""
+    if not (PH50 / "config.json").exists():
+        pytest.skip("data/square_ph50_zarr 없음")
+    from manibot.policies.vip_stg import make_vip_stg_policy
+    from manibot.utils.dataset_utils import create_dataset_stats
+    from manibot.utils.task_utils import derive_task_meta
+
+    def build(extra):
+        with initialize_config_dir(version_base="1.3", config_dir=CFG_DIR):
+            cfg = compose("default_policy", overrides=[
+                "task=square_ph50", "policy=diffusion_vip_stg", f"base_dir={REPO}", "device=cpu",
+                "policy.vip_stg.weight=0.5", f"task.dataset_root={PH50}"] + extra)
+        meta, stats = create_dataset_stats(cfg)
+        derive_task_meta(cfg.task, meta)
+        return make_vip_stg_policy(cfg, meta, stats)[0]
+
+    new = build([])
+    gc = torch.arange(2 * 2 * (9 + 2048), dtype=torch.float32).reshape(2, -1)
+    assert torch.equal(new.diffusion.stg_input(gc), gc.reshape(2, 2, 9 + 2048)[..., 9:].flatten(1))
+    old = build(["~policy.vip_stg.head_hidden", "~policy.vip_stg.image_only"])
+    head = old.diffusion.stg_head
+    assert isinstance(head, torch.nn.Linear) and head.in_features == (9 + 2048) * 2 and head.bias is None
+
+
+def test_resnet18_encoder_is_base_dp_plus_stg_head():
+    """encoder=resnet18 (11-26 결정 25): 인코더·UNet 이 policy=diffusion 과 이름·모양까지 같고, 다른 것은 STG 헤드뿐이다.
+    헤드 입력 = 카메라 2 x spatial softmax 64 x 관측 2. 두 손실 모두 인코더로 그래디언트가 가고, 행동 생성도 돈다."""
+    if not (PH50 / "config.json").exists():
+        pytest.skip("data/square_ph50_zarr 없음")
+    from manibot.policies.factory import make_policy
+    from manibot.utils.dataset_utils import create_dataset_stats
+    from manibot.utils.task_utils import derive_task_meta
+
+    def build(policy_name, extra=()):
+        with initialize_config_dir(version_base="1.3", config_dir=CFG_DIR):
+            cfg = compose("default_policy", overrides=[
+                "task=square_ph50", f"policy={policy_name}", f"base_dir={REPO}", "device=cpu",
+                f"task.dataset_root={PH50}", *extra])
+        meta, stats = create_dataset_stats(cfg)
+        derive_task_meta(cfg.task, meta)
+        return cfg, make_policy(cfg, meta, stats)[0]
+
+    cfg, stg = build("diffusion_r18_stg", ["policy.vip_stg.weight=0.5"])
+    _, dp = build("diffusion")
+    vs = cfg.policy.vip_stg
+    assert cfg.policy.name == "diffusion_vip_stg" and vs.encoder == "resnet18" and vs.encoder_lr_scale == 1.0
+    assert list(vs.head_hidden) == [256, 256] and vs.image_only
+    shapes = lambda m: {n: tuple(p.shape) for n, p in m.named_parameters()}  # noqa: E731
+    assert shapes(stg.diffusion.rgb_encoder) == shapes(dp.diffusion.rgb_encoder)
+    assert shapes(stg.diffusion.unet) == shapes(dp.diffusion.unet)
+    extra = set(shapes(stg.diffusion)) - set(shapes(dp.diffusion))
+    assert extra and all(n.startswith("stg_head.") for n in extra) and set(shapes(dp.diffusion)) <= set(shapes(stg.diffusion))
+    assert stg.diffusion.stg_head[0].in_features == 2 * 64 * 2
+    lrs = [g["lr"] for g in stg.get_optimizer().param_groups]
+    assert lrs[0] == lrs[1] == cfg.optimizer_lr
+
+    stg.train()
+    stg.stg_weight = 0.5
+    batch = _batch(stg, 3, 3)
+    sb = stg._stack_images(batch)
+    gc = stg.diffusion._prepare_global_conditioning(sb)
+    assert gc.shape == (6, 2 * (9 + 2 * 64))
+    bc, mask = sb["bc_mask"], sb["stg_mask"]
+    l_bc = stg.diffusion.bc_loss(gc[bc], sb["action"][bc], sb["action_is_pad"][bc])
+    l_stg = F.cross_entropy(stg._stg_logits(gc[mask]), sb["stg_label"][mask].long())
+    params = list(stg.diffusion.rgb_encoder.parameters())
+    for loss in (l_bc, l_stg):
+        g = torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+        assert sum(float(x.abs().sum()) for x in g if x is not None) > 0
+    loss, info = stg(batch)
+    assert torch.isfinite(loss) and info["stg_weight"] == 0.5
+    stg.eval()
+    with torch.no_grad():
+        acts = stg.diffusion.generate_actions(sb)
+    assert acts.shape == (6, 8, 7)
+
+
+def test_head_only_keeps_dp_policy_and_trains_head(tmp_path):
+    """결정 29 (11-27): 일반 DP 체크포인트를 싣고(학습 가중치 다음 EMA) 정책을 고정한 채 헤드만 학습한다.
+    정책(인코더 · UNet · 버퍼)은 DP EMA 와 비트 단위로 같고, 헤드 스텝 뒤에도 그대로이며, 헤드만 바뀐다.
+    정책 쪽에는 기울기가 아예 생기지 않는다(None)."""
+    if not (PH50 / "config.json").exists():
+        pytest.skip("data/square_ph50_zarr 없음")
+    from manibot.policies.factory import make_policy
+    from manibot.scripts.train_vip_stg import head_only_step, load_dp_into
+    from manibot.utils.dataset_utils import create_dataset_stats
+    from manibot.utils.task_utils import derive_task_meta
+
+    def build(policy_name):
+        with initialize_config_dir(version_base="1.3", config_dir=CFG_DIR):
+            cfg = compose("default_policy", overrides=[
+                "task=square_ph50", f"policy={policy_name}", f"base_dir={REPO}", "device=cpu",
+                f"task.dataset_root={PH50}"])
+        meta, stats = create_dataset_stats(cfg)
+        derive_task_meta(cfg.task, meta)
+        return make_policy(cfg, meta, stats)[0]
+
+    torch.manual_seed(1)
+    dp, stg = build("diffusion"), build("diffusion_r18_stg")
+    dp.save_pretrained(tmp_path)
+    shadow = [p.detach() + 0.01 * torch.randn_like(p) for p in dp.parameters()]   # EMA 가 학습 가중치와 다르게
+    torch.save({"ema": {"shadow_params": shadow}}, tmp_path / "training_state.pt")
+
+    load_dp_into(stg, tmp_path, "cpu")
+    head = {id(p) for p in stg.diffusion.stg_head.parameters()}
+    body = [p for p in stg.parameters() if id(p) not in head]
+    assert len(body) == len(shadow) and all(torch.equal(p, s) for p, s in zip(body, shadow))
+    dp_buffers = dict(dp.named_buffers())
+    assert all(torch.equal(v, dp_buffers[k]) for k, v in stg.named_buffers() if k in dp_buffers)
+
+    for p in stg.parameters():
+        p.requires_grad_(False)
+    for p in stg.diffusion.stg_head.parameters():
+        p.requires_grad_(True)
+    stg.eval()
+    frozen = {k: v.clone() for k, v in stg.state_dict().items() if ".stg_head." not in k}
+    head0 = [p.clone() for p in stg.diffusion.stg_head.parameters()]
+    opt = torch.optim.AdamW(list(stg.diffusion.stg_head.parameters()), lr=1e-3)
+    batch = _batch(stg, 0, 4)
+    for _ in range(2):
+        loss, gn = head_only_step(stg, batch, opt)
+        assert np.isfinite(loss) and np.isfinite(gn)
+    assert all(torch.equal(v, frozen[k]) for k, v in stg.state_dict().items() if ".stg_head." not in k)
+    assert all(p.grad is None for p in body)
+    assert any(not torch.equal(a, b) for a, b in zip(head0, stg.diffusion.stg_head.parameters()))
+
+    # 라운드 정책 체크포인트(헤드 키 포함, EMA 도 헤드까지)에서도 같은 방식으로 정책 몫만 싣는다
+    rnd = tmp_path / "round"
+    stg.save_pretrained(rnd)
+    rshadow = [p.detach() + 0.01 * torch.randn_like(p) for p in stg.parameters()]
+    torch.save({"ema": {"shadow_params": rshadow}}, rnd / "training_state.pt")
+    other = build("diffusion_r18_stg")
+    load_dp_into(other, rnd, "cpu")
+    obody = [p for p in other.parameters() if id(p) not in {id(q) for q in other.diffusion.stg_head.parameters()}]
+    assert all(torch.equal(p, s) for p, s in zip(obody, rshadow[:len(obody)]))

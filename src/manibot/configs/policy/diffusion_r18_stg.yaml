@@ -1,0 +1,14 @@
+# @package _global_
+
+# 공유 백본 ResNet18 DP + STG 헤드 (2026-11-26, 계획 결정 25 — 사용자·희민 "모든 비전인코더는 ResNet18로").
+# diffusion_vip_stg.yaml 을 그대로 쓰고 인코더만 base DP(policy=diffusion)와 같은 ResNet18 로 바꾼다 — 인코더·UNet·
+# 스케줄러·lr 이 base DP 와 같아서 DP 와 DP+STG 의 차이는 STG 헤드와 그 손실뿐이다. policy.name 은 그대로
+# diffusion_vip_stg (factory·train_vip_stg 가 이 이름으로 고른다).
+defaults:
+  - diffusion_vip_stg
+  - _self_
+
+policy:
+  vip_stg:
+    encoder: resnet18
+    encoder_lr_scale: 1.0       # base DP 는 인코더도 같은 lr (VIP 0.1 은 사전학습 가중치 미세조정용)

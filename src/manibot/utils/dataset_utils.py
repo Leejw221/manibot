@@ -160,9 +160,9 @@ def create_dataloader(dataset, cfg: DictConfig, is_training=True):
             cfg.network.pred_horizon - cfg.network.action_horizon - cfg.network.obs_horizon + 1
         )
     ft = cfg.get("finetune", None)
-    # 샘플을 골라 빼려면(sirius_drop_preintv_min, train.py) indices 를 가진 샘플러가 있어야 한다 —
+    # 샘플을 골라 빼려면(sirius_drop_preintv_min · sample_filter, train.py) indices 를 가진 샘플러가 있어야 한다 —
     # drop_n_last_frames=0 이면 DataLoader 가 만드는 RandomSampler 라 고를 수 없다
-    pick = is_training and ft is not None and bool(ft.get("sirius_drop_preintv_min"))
+    pick = is_training and ft is not None and bool(ft.get("sirius_drop_preintv_min") or ft.get("sample_filter"))
     if drop_n_last_frames > 0 or pick:
         shuffle = False
         sampler = EpisodeAwareSampler(
