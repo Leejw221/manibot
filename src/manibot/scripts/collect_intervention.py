@@ -263,6 +263,11 @@ def collect(cfg: DictConfig):
                     merger.clear()
                     last_action = None
                 action = merger.get_action(step)
+                if action is None and pool is None:
+                    # 동기 추론(async_infer=false) — 평가 하네스처럼 행동이 없을 때 그 자리에서 추론한다. 이 경로가 없으면
+                    # 요청이 ②(pool 필요)에서 한 번도 안 나가 같은 step 을 무한히 돈다 (2026-11-29 개입 없는 자율 수집에서 발견)
+                    merger.submit(step - off, np.asarray(predict_fn(list(hist))))
+                    action = merger.get_action(step)
                 if action is None and pending is not None:
                     # 콜드 스타트 — 첫 청크는 기다린다 (실물은 자세를 유지하며 기다린다)
                     t_obs, fut = pending
