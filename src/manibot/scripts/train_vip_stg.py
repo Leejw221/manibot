@@ -59,6 +59,12 @@ https://app.notion.com/p/400bd012de0081159d75c0a54b2b0f2a 의 결정 목록 — 
   없는데, 이런 차이를 STG가 만들어줄 수 있다고 생각하거든. 그래서 라운드가 증가할수록 더 성능이 상승할거 같다".
   우선 seed 0 (사용자 "seed 는 우선 0으로 비교하자"). 배경: 자율 rollout counterfactual(~/claude/autoroll)에서 STG 가
   실패로 이끈 구간을 못 갈랐고, R1 의 무개입 robot 은 Δ≈1 이라 STG 가 가를 거리가 없었다 — 갈릴 거리가 있는 곳에 넣는다.
+- weighting=robot_uniform | robot_success | robot_stg (2026-11-29, 사용자 "이 실험은 STG로 샘플별 판단하는게 효과가 있다를
+  중심으로" · "코드 고칠거 고치고"): R1~R4 비교에서 STG 가 SIRIUS 대비 옮긴 가중이 전체의 6~7% 뿐이었고(같은 PC 짝에서도
+  차이 없음), 문헌(SARM RA-BC·DWBC)은 품질이 섞인 데이터에 가중을 전체로 주고 비교했다. 그래서 풀을 시연 + 개입 없이 굴린
+  base 정책 100 판(성공·실패 모두)으로 바꾸고 robot 분배만 바꾼다 — U 균등 · E 실패 판 0(판 단위) · S STG(샘플 단위).
+  세 팔 모두 시연 1 · robot 평균 1. E 는 policy.vip_stg.episode_success(수집기의 episode_success.json)로 판 성공을 읽는다.
+  뺀 것: S 의 가중을 판 안에서 섞는 대조(S-섞기) — 사용자 "S-섞기를 굳이 넣어여하나 싶네", 판 단위 대조는 E 로 둔다. 계획 ~/claude/r18_rounds/sample_stg/plan_1129.md.
 """
 
 import json
@@ -79,6 +85,7 @@ from manibot.datasets.joint_stg import (
     chunk_rates,
     intv_robot_pool,
     linear_weights,
+    robot_weights,
     round_pools,
     sirius_stg_weights,
     sirius_weights,
@@ -101,6 +108,8 @@ from manibot.utils.task_utils import derive_task_meta, is_sim_task, make_eval_en
 logger = logging.getLogger(__name__)
 
 STG_KEYS = ("bc_mask", "stg_mask", "stg_label", "bc_rate", "bc_floor", "bc_weight")
+# 개입 없는 자율 데이터 실험의 세 팔 (2026-11-29, datasets/joint_stg.py robot_weights)
+ROBOT_MODES = ("robot_uniform", "robot_success", "robot_stg", "robot_success_stg")   # robot_success_stg 11-30
 
 
 class VipStgTrainer(PolicyTrainer):
@@ -181,13 +190,31 @@ def round_weights(cfg, base, edi):
     rate = chunk_rates(sc["d"], edi, base.delta_indices[ACTION], vs.rate, vs.gamma)
     ep = np.repeat(np.arange(len(edi["to"])), edi["to"] - edi["from"])
     kind = np.where(~keep, -1, np.where(ep < n_demo, 0, np.where(floor, 1, 2)))   # -1 제외 · 0 시연 · 1 개입 · 2 robot
-    if vs.weighting not in ("linear", "batch_share", "sirius", "sirius_stg"):
-        raise ValueError(f"policy.vip_stg.weighting={vs.weighting!r} — linear | batch_share | sirius | sirius_stg")
-    weight = {"sirius": lambda: sirius_weights(kind), "sirius_stg": lambda: sirius_stg_weights(rate, kind)}.get(
+    if vs.weighting not in ("linear", "batch_share", "sirius", "sirius_stg") + ROBOT_MODES:
+        raise ValueError(f"policy.vip_stg.weighting={vs.weighting!r} — linear | batch_share | sirius | sirius_stg | "
+                         + " | ".join(ROBOT_MODES))
+    ep_success = None
+    if vs.weighting in ("robot_success", "robot_success_stg") or vs.get("stg_success_only"):
+        # 판별 성공은 수집기가 LeRobot 폴더 옆 episode_success.json 에 둔다(zarr 로 안 넘어간다) — 시연 뒤 판 순서 그대로
+        succ = np.asarray(json.loads(Path(vs.episode_success).read_text()), dtype=bool)
+        if len(succ) != len(edi["to"]) - n_demo:
+            raise ValueError(f"episode_success {len(succ)}개 != 시연 뒤 에피소드 {len(edi['to']) - n_demo}개")
+        ep_success = np.r_[np.ones(n_demo, bool), succ][ep]
+    if vs.get("stg_success_only"):
+        # 2026-11-30 사용자 "STG는 라운드마다 재학습": STG 정답은 "판 끝까지 남은 스텝"이라 성공 판(·시연)에서만 맞는 정답이다.
+        # 개입 없는 풀의 실패 판 끝은 목표가 아니므로 STG 풀에서 뺀다(BC 풀은 그대로). 노션 「AI로봇 최종 발표 실험 구성」.
+        stg_keep = stg_keep & ep_success
+    weight = {"sirius": lambda: sirius_weights(kind), "sirius_stg": lambda: sirius_stg_weights(rate, kind),
+              **{m: (lambda m=m: robot_weights(rate, kind, m, ep_success)) for m in ROBOT_MODES}}.get(
         vs.weighting, lambda: linear_weights(rate, kind))()
     info = {"stg_scores": str(vs.stg_scores), "scored_by": str(sc["checkpoint"]), "rate": str(vs.rate),
             "gamma": float(vs.gamma), "weighting": str(vs.weighting), "excluded_frames": int((~keep).sum()),
-            "intv_robot": bool(vs.intv_robot), "stg_excluded_frames": int((~stg_keep).sum())}
+            "intv_robot": bool(vs.intv_robot), "stg_excluded_frames": int((~stg_keep).sum()),
+            "stg_success_only": bool(vs.get("stg_success_only"))}
+    if ep_success is not None:
+        info["episode_success"] = {"file": str(vs.episode_success),
+                                   "robot_frames_success": int((ep_success & (kind == 2)).sum()),
+                                   "robot_frames_fail": int((~ep_success & (kind == 2)).sum())}
     for k, name in enumerate(("demo", "intv", "robot")):
         r, w = rate[kind == k], weight[kind == k]
         info[name] = {"n": int(len(r)), "rate_mean": float(r.mean()) if len(r) else None,
@@ -374,7 +401,7 @@ def main(cfg: DictConfig):
         bc_idx, stg_idx = bc_idx[rnd["keep"][bc_idx]], stg_idx[rnd["stg_keep"][stg_idx]]
     if rnd is None:
         bc_extra = {}
-    elif vs.weighting in ("linear", "sirius", "sirius_stg"):      # 모두 미리 계산한 샘플 가중을 (1/B)Σ w·l 로
+    elif vs.weighting in ("linear", "sirius", "sirius_stg") + ROBOT_MODES:   # 모두 미리 계산한 샘플 가중을 (1/B)Σ w·l 로
         bc_extra = {"bc_weight": rnd["weight"]}
     else:
         bc_extra = {"bc_rate": rnd["rate"], "bc_floor": rnd["floor"]}

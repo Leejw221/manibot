@@ -63,6 +63,10 @@ policy:
                                 # batch_share = (가) 배치 몫 max(0,Δ)/Σ, 시연·개입 하한 1/B (비교 실험용)
                                 # sirius = 같은 풀에 SIRIUS 클래스 상수 가중(시연 1 · 개입 0.5/P · robot 나머지, preintv 0) — 가중 규칙만 바꾼 비교 (10-24 결정 22)
                                 # sirius_stg = sirius 클래스 몫 + robot 몫을 robot 샘플끼리 max(0,Δ) 비율로 나눔 (11-27 결정 26, DP-STG 시스템)
+                                # robot_uniform | robot_success | robot_stg = 개입 없는 자율 데이터 실험(11-29) — 시연 1 · robot 평균 1,
+                                #   robot 을 균등 · 성공 판만 · STG 비율로 (datasets/joint_stg.py robot_weights)
+    episode_success: null       # weighting=robot_success(_stg) · stg_success_only 용 — 수집기의 episode_success.json (시연 뒤 판 순서의 성공 여부)
+    stg_success_only: false     # 11-30: STG 풀을 시연 + 성공 판으로 (개입 없는 풀에서 헤드를 다시 학습할 때 — 실패 판 끝은 목표가 아니다)
     n_demo_episodes: 50         # 데이터 앞쪽 시연 에피소드 수 — 시연은 merge_zarr 가 action_mode 를 robot 으로 채워 라벨로 못 가른다
     head_only_from: null        # 결정 29(11-27): 일반 DP 체크포인트 폴더를 주면 그 정책을 고정하고 STG 헤드만 학습한다(train_head_only)
     head_epochs: 200            # 헤드만 학습할 때 길이 = 이 값 x ceil(STG 풀 / stg_batch) (200 epoch 규칙, 결정 25)

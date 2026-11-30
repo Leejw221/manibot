@@ -175,6 +175,62 @@ def sirius_stg_weights(rate, kind):
     return w
 
 
+def robot_weights(rate, kind, mode, ep_success=None):
+    """(N,) 개입 없는 자율 데이터 실험의 BC 가중 (2026-11-29 사용자: "STG로 샘플별 판단하는게 효과가 있다"를 본다).
+    풀 = 시연 + 개입 없이 끝까지 굴린 정책 판(성공·실패 모두). 세 팔 모두 시연 1 · robot 평균 1(robot 총가중 = robot 샘플 수)
+    로 맞춰 가중의 세기가 아니라 robot 안의 분배만 다르게 한다 — 계획 ~/claude/r18_rounds/sample_stg/plan_1129.md.
+      robot_uniform = robot 모두 1 — 평가 없음(일반 BC 와 같다)
+      robot_success = 성공 판 robot 은 같은 값, 실패 판 0 — 판 단위 평가(시뮬 성공 판정을 라벨로 쓴다). 가중 0 은 빼는 것과 같고
+                      풀·스텝은 다른 팔과 같게 둔다(사용자 11-29 "가중치 0을 주면 거의 빼는거와 같잖아")
+      robot_stg     = s_i / mean(s), s = max(0, Δ) — 샘플 단위 평가(라벨 없음, sirius_stg_weights 의 robot 분배와 같은 s)
+      robot_success_stg = 성공 판 robot 은 (robot 수 / 성공 판 robot 수) · s_i / mean_성공판(s), 실패 판 0 (2026-11-30 사용자:
+                      "성공한 에피소드로만 STG 학습을 했을 때도 어떻게 되는지 분석해야"). robot_success 와 판별 총가중이 같고
+                      성공 판 안의 분배만 STG 로 다르다 — E 대 E+S 가 "성공 판정 위에 STG 가 보태나" 하나만 재게 하려고.
+                      노션 「AI로봇 최종 발표 실험 구성」(428bd012de008132aa8ff24e2c0b476b).
+    ep_success: (N,) bool — 그 프레임이 속한 판의 성공 여부(robot_success · robot_success_stg 가 쓴다).
+    개입 라벨이 있으면 SIRIUS 클래스 규칙이 끼어야 해서 이 함수의 범위 밖이다 — 멈춘다."""
+    rate, kind = np.asarray(rate, dtype=np.float64), np.asarray(kind)
+    # 입력 검사 (11-29 Codex 검토: NaN 은 mean<=0 검사를 지나가고, 모르는 kind 는 조용히 0 이 된다)
+    if rate.shape != kind.shape or rate.ndim != 1:
+        raise ValueError(f"rate {rate.shape} · kind {kind.shape} — 같은 (N,) 이어야 한다")
+    if not set(np.unique(kind).tolist()) <= {-1, 0, 2}:
+        raise ValueError(f"kind {sorted(set(np.unique(kind).tolist()))} — 이 규칙은 -1 제외 · 0 시연 · 2 robot 만 (개입 없는 풀 전용)")
+    w = np.where(kind == 0, 1.0, 0.0)
+    robot = kind == 2
+    if not robot.any():
+        return w
+    if mode == "robot_uniform":
+        w[robot] = 1.0
+    elif mode in ("robot_success", "robot_success_stg"):
+        ok = np.asarray(ep_success, dtype=bool)
+        if ok.shape != kind.shape:
+            raise ValueError(f"ep_success {ok.shape} != kind {kind.shape}")
+        good = robot & ok
+        if not good.any():
+            raise ValueError(f"성공 판 robot 샘플이 없다 — {mode} 를 정규화할 수 없다")
+        w[good] = robot.sum() / good.sum()      # 실패 판이 없으면 U 와 같아진다
+        if mode == "robot_success_stg":
+            if not np.isfinite(rate[good]).all():
+                raise ValueError("성공 판 robot 진척률에 비유한 값")
+            s = np.maximum(0.0, rate[good])
+            if s.mean() <= 0:
+                raise ValueError("성공 판 robot 진척률이 모두 0 이하")
+            w[good] *= s / s.mean()             # 성공 판 합은 robot_success 와 같다
+    elif mode == "robot_stg":
+        if not np.isfinite(rate[robot]).all():
+            raise ValueError("robot 진척률에 비유한 값")
+        s = np.maximum(0.0, rate[robot])
+        if s.mean() <= 0:
+            raise ValueError("robot 진척률이 모두 0 이하")
+        w[robot] = s / s.mean()
+    else:
+        raise ValueError(f"robot_weights mode={mode!r} — robot_uniform | robot_success | robot_stg | robot_success_stg")
+    # 세 팔 공통 불변식: 시연 합 = 시연 수 · robot 합 = robot 수 · 유한 · 음수 없음
+    assert np.isfinite(w).all() and (w >= 0).all()
+    assert np.isclose(w[kind == 0].sum(), (kind == 0).sum()) and np.isclose(w[robot].sum(), robot.sum())
+    return w
+
+
 class JointStgDataset(torch.utils.data.Dataset):
     def __init__(self, base, stg_idx, labels, num_bins, bc_rate=None, bc_floor=None, bc_weight=None):
         """bc_rate·bc_floor: (N,) 라운드 학습의 BC 샘플 진척률과 하한 대상 (weighting=batch_share).
