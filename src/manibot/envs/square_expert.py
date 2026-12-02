@@ -811,6 +811,30 @@ MAX_TRIES = 3           # 실패 종류별 재시도 상한 (파지 · 놓침 ·
 S_GRIP_BUDGET = 30      # 그리퍼가 다 여닫히기를 기다리는 상한 [step]
 GRIP_CONTACT = 0.034    # 개구가 이보다 작으면 손가락이 손잡이(폭 31.8 mm)에 닿았다 — 바로 든다 (시연: 닫기 9 스텝 뒤 닿고 13 스텝 뒤 5 mm 듦)
 S_WAIT = 40             # 놓은 뒤 너트가 내려가기를 기다리는 스텝
+# ── 실패 상태에서 넘겨받았을 때의 복구 (2026-12-01, 사용자 "복구를 고쳐봐") ─────────────────────────────────
+# 11-30 측정: 실패 상태 + 15 스텝에서 넘겨받으면 43 판 중 24 판만 복구 [~/claude/r18_rounds/late_intv/out/probe_s0_det_old.json].
+# 원인 셋 [expert_diag.py]: ① joint7 이 한계(166°)라 가까운 쪽 파지 자세를 못 맞추고 10~25° 어긋난 채 닫음 ② 관절 2·4·7 한계로
+# 18~21 cm 앞에서 멈췄는데 기준 궤적 시간이 끝났다고 그 자리에서 닫음 ③ 너트가 봉에 기울어 걸린 것을 '끼워짐'으로 보고 열고 기다리기만 함.
+ARRIVE_TOL = 0.03       # ② 파지점에서 이만큼 안에 들어와야 닫는다 [m]. 1 cm 는 너무 좁았다 — 닿는 판도 손가락이 너트에 걸려 수평 2.2 cm ·
+                        # 높이 1 cm 에서 서고(그래도 잡힘, 11-30 ep62), 못 닿는 판은 관절 2·4 한계로 17.8 cm 에서 선다(ep3) [12-01 측정]
+ARRIVE_WAIT = 15        # ② 기준이 끝난 뒤 실제 손끝이 따라오기를 기다리는 상한 [step] [내 선택]
+JAM_WAIT = 30           # ③ 놓고 S_WAIT 뒤에도 끼워진 채 성공이 안 나면 이만큼 더 보고 '봉에 걸림'으로 본다 [step] [내 선택]
+TURN_SPLIT = np.radians(120)   # ① 파지 자세까지 손목 회전이 이보다 크면 중간 경유점에서 반만 돌려 도는 방향을 고정한다 [내 선택]
+READY_OFF = np.array([0.457, 0.0, 0.099])   # ② 못 닿으면 가는 준비점 = 리셋 직후 손끝(베이스 + 이만큼) [12-01 실측: 손끝 (-0.103, 0, 1.011) ·
+                        # 베이스 (-0.56, 0, 0.912)]. 정책이 남긴 팔 자세(관절 2·4 한계)에서 같은 자리로 다시 내려가면 또 막혔다(ep0·3·86) —
+                        # 처음 자세 쪽으로 돌아가 제어기 nullspace 가 관절을 풀게 한 뒤 다시 잡는다 [내 선택]
+READY_R = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])   # 준비점 자세 = 리셋 직후 손끝 자세(하향 · joint7 45°)에서 13° 기울기를 뺀 것
+STRETCH_J4 = np.radians(-20.0)   # ② joint4(팔꿈치)가 이보다 펴졌으면(한계 −4°) 팔이 거의 일자다. [12-01 실측 ep0·51: joint2 101°(한계) · joint4 −4~−6° 로
+                        # 앞으로 뻗은 채 OSC 가 손끝을 몸쪽으로 못 당겨 17~18 cm 앞에서 섰다 — 준비점으로 보내도 같은 이유로 못 갔다]
+BENT_J4 = np.radians(-80.0)   # ② 팔꿈치가 이보다 펴진 채 몸쪽(베이스 쪽)으로 와야 하면 높이를 지키며 먼저 너트 위로 간 뒤 내린다.
+                        # [12-01 ep3·86: 넘겨받을 때 −48° — 내려가며 동시에 몸쪽으로 오는 대각선 경로에서 OSC 가 팔꿈치를 접는 대신 어깨를
+                        # 숙여 −4°(한계)까지 펴졌고 거기서는 준비점으로도 못 풀었다. 로봇만 처음 자세로 두면 같은 너트를 137 스텝에 잡았다.
+                        # −60° 로는 ep86(넘겨받을 때 −92° → 감속 중 앞으로 9 cm 더 가며 −55~−62°)이 경계에 걸려 −80° 로 넓혔다 — 처음부터 풀 땐 −150° 근처]
+IN_MIN = 0.03           # ② 손끝-베이스 수평 거리가 이만큼 넘게 줄어야 할 때만 '몸쪽으로 온다'고 본다 [m] [내 선택]
+HIGH_DZ = 0.25          # ② 일자 팔을 풀 때 먼저 손끝을 들어 올릴 높이 = 베이스 + 이만큼 [m] [내 선택] — 들면서 어깨가 뒤로 젖혀져 팔꿈치가 접힌다
+J7_GAIN = -1.5          # ① 월드 yaw 를 d 돌리면 joint7 은 약 J7_GAIN·d 움직인다. [실측 12-01: +30° 명령 → joint7 −40.9°, −30° → +40.9°
+                        # (다른 관절도 같이 돌아 1:1 이 아니다)] 크기는 여유를 두어 1.5. ⚠ SquareExpert._choose_yaw 의 "joint7 + d" 는 부호가
+                        # 반대다 — 한계 근처에서 한계 쪽으로 돌았다. 예전 전문가(R1~R3 수집)는 그대로 두고 SquareSmoothExpert 만 이 값을 쓴다
 # 상한 — 처음부터 끝까지 길이가 시연 평균(149)에 오도록 TIME_SCALE 하나로 맞춘다 (s 배 = 속도 s · 가속도 s² · 저크 s³).
 TIME_SCALE = 1.0
 LIM_POS0 = (0.017, 0.0025, 0.0006)        # [m/step · /step² · /step³] (시연 최고속 16.6 mm/step) — t1(0.015·0.0015·0.0003) 은 길이 230
@@ -830,12 +854,29 @@ class SquareSmoothExpert(SmoothExpert):
         super().__init__(env, lim_pos=(LIM_POS0[0] * s, LIM_POS0[1] * s ** 2, LIM_POS0[2] * s ** 3),
                          lim_rot=(LIM_ROT0[0] * s, LIM_ROT0[1] * s ** 2, LIM_ROT0[2] * s ** 3), grip_eps=GRIP_EPS)
         self.geo = SquareExpert(env, jitter=False, continuous=True)     # 기하·판정 함수만 쓴다
-        self.fails = dict(grasp=0, drop=0, insert=0, place=0)
+        self.fails = dict(grasp=0, drop=0, insert=0, place=0, reach=0, jam=0)
         self.R_grasp = None
         self.target_yaw = None
         self.t_check = self.t_phase = 0
+        self.t_done = None             # pick 기준이 끝난 스텝 — 실제 손끝 도착을 기다리기 시작한 때 (ARRIVE_WAIT)
+        self.unjam = False             # 봉에 걸린 너트를 다시 잡아 빼는 중 — 끼워짐을 '놓을 때'로 보지 않는다
+        self.go_ready = False          # 못 닿았다 — 열고 든 뒤 준비점(READY_OFF)을 거쳐 다시 잡는다
+        self.avoid_R = None            # 못 닿은 파지 자세 — 다음엔 반대쪽(180°)을 먼저 고른다
+        self.n_ready = 0               # 준비점에 다녀온 횟수 — 일자 팔이 안 풀려도 무한히 돌지 않게
 
     # ── 상태 판정 ──
+    def _stretched(self, lim=STRETCH_J4):
+        r = self.env.robots[0]
+        return float(self.sim.data.qpos[r._ref_joint_pos_indexes[3]]) > lim
+
+    def _to_ready(self, n):
+        """손끝을 그 자리에서 높이 든 뒤(일자 팔 풀기) 준비점(리셋 직후 손끝 자세)으로 간다."""
+        self.n_ready += 1
+        p = self.ref(n)["P"]
+        zb = self.geo._base()[2]
+        self.go(n, [dict(name="high", p=np.r_[p[:2], max(p[2], zb + HIGH_DZ)], v=V_UP_PASS),
+                    dict(name="ready", p=self.geo._base() + READY_OFF, R=READY_R)], "ready", -1.0)
+
     def _closed(self):
         q = self.gripper_q()
         return q[0] - q[1] < 0.05
@@ -869,9 +910,11 @@ class SquareSmoothExpert(SmoothExpert):
         g = self.geo
         p = g._eef()[0]
         h = g._handle()
-        if g.holding():
-            (self._release if self._deep() else self._transport)(n)
-        elif self._engaged():
+        if not g.holding() and self._stretched() and self.n_ready < 2:
+            self._to_ready(n)             # 팔이 앞으로 일자로 뻗었다 — 먼저 들어 올려 풀고 준비점을 거친다
+        elif g.holding():
+            (self._release if (self._deep() and not self.unjam) else self._transport)(n)
+        elif self._engaged() and not self.unjam:
             self._release(n)              # 이미 봉에 걸려 있다 — 열고 비켜 준다
         elif self._closed() and np.linalg.norm(p[:2] - h[:2]) < 0.06 and p[2] < h[2] + CLEAR_DZ + 0.02:
             self._reopen(n)               # 닫힌 손가락이 너트 가까이 — 그 자리에서 열며 든다
@@ -887,7 +930,17 @@ class SquareSmoothExpert(SmoothExpert):
         g, ph = self.geo, self.phase
         if ph == "pick":
             if self.motion_done(n):
-                self._close(n)
+                # 기준이 끝나도 실제 손끝이 파지점에 와야 닫는다 — 못 오면(관절 한계 등) 들고 다시, MAX_TRIES 넘으면 포기
+                if np.linalg.norm(g._eef()[0] - self.wps[-1]["p"]) < ARRIVE_TOL:
+                    self._close(n)
+                elif self.t_done is None:
+                    self.t_done = n
+                elif n - self.t_done >= ARRIVE_WAIT:
+                    self.t_done = None
+                    if not self._fail("reach", n):
+                        self.go_ready = True
+                        self.avoid_R = self.R_grasp
+                        self._reopen(n)
             else:
                 self._retarget(n, self._pick_wps)
         elif ph == "close":
@@ -899,14 +952,23 @@ class SquareSmoothExpert(SmoothExpert):
                     self._reopen(n)
         elif ph == "reopen":
             if self.motion_done(n) and (self._opened() or n - self.t_phase >= S_GRIP_BUDGET):
-                self._pick(n)
+                if self.go_ready:
+                    self.go_ready = False
+                    self._to_ready(n)
+                else:
+                    self._pick(n)
+        elif ph == "ready":
+            if self.motion_done(n):
+                self._decide(n)
         elif ph == "transport":
+            if self.unjam and not self._engaged():
+                self.unjam = False        # 봉에서 빠졌다 — 이제 보통 삽입으로
             if not g.holding():
-                if self._engaged():
+                if self._engaged() and not self.unjam:
                     self._release(n)
                 elif not self._fail("drop", n):
                     self._reopen(n)
-            elif self._deep():
+            elif self._deep() and not self.unjam:
                 self._release(n)
             elif self.motion_done(n):     # 끝점까지 내렸는데 안 들어갔다(걸림) — 다시 들어 정렬부터
                 if not self._fail("insert", n):
@@ -914,23 +976,85 @@ class SquareSmoothExpert(SmoothExpert):
             else:
                 self._retarget(n, self._transport_wps)
         elif ph == "release":
-            if self.motion_done(n) and n - self.t_phase >= S_WAIT and not self._engaged():
-                if not self._fail("place", n):
-                    self._decide(n)
+            if self.motion_done(n) and n - self.t_phase >= S_WAIT:
+                if not self._engaged():
+                    if not self._fail("place", n):
+                        self._decide(n)
+                elif n - self.t_phase >= S_WAIT + JAM_WAIT:
+                    # 끼워진 채 성공이 안 난다 = 봉에 기울어 걸렸다 — 다시 잡아 곧게 빼고(_transport_wps 의 up) 다시 끼운다
+                    if not self._fail("jam", n):
+                        self.unjam = True
+                        self._decide(n)
 
     # ── 단계별 경유점 ──
     def _pick(self, n):
         self.R_grasp = None
+        self.t_done = None
         wps = self._pick_wps(n, first=True)
         self.R_grasp = wps[-1]["R"]
         self.go(n, wps, "pick", -1.0)
         self.t_check = n
 
-    def _pick_wps(self, n, first=False):
-        """손잡이 위 정렬점(지나감) -> 파지점(멈춤). 손이 낮고 멀면 먼저 그 자리에서 천천히 든다(clear)."""
+    def _grasp_choice(self):
+        """하향 파지 자세 둘(접근축 둘레 180° 차이) 중 **joint7 한계 안에서** 손목 회전이 가장 작은 쪽과 그 회전(월드 z 둘레, rad).
+
+        `SquareExpert._grasp_frame` 은 지금 손목에서 가까운 쪽만 본다. 실패 상태에서 넘겨받으면 joint7 이 이미 한계 근처라
+        가까운 쪽이 한계 밖일 수 있다 — 그러면 자세가 모자란 채 내려가 파지가 깨졌다 [11-30 ep15·21, 오차 10~25°].
+        사용자 12-01 "IK가 안되면 회전을 마지막 joint를 회전시켜서 진행하던지" — 반대쪽 자세(joint7 을 반대로 돌려 닿는 쪽)를
+        고른다. joint7 예측 = 지금 joint7 + J7_GAIN x 월드 yaw 변화."""
         g = self.geo
-        R = g._grasp_frame()
-        if self.R_grasp is not None:      # 다시 잴 때 180° 반대쪽 해로 바뀌지 않게 처음 고른 쪽에 붙인다
+        R0 = g._grasp_frame()
+        Rc = self.ref(self.n)["R"]
+        j7 = g._j7()
+        best = None
+        cands = [R0, roll(R0, np.pi)]
+        if self.avoid_R is not None:      # 직전에 못 닿은 자세는 뒤로 — 반대쪽이 joint7 안이면 그쪽을 쓴다
+            cands.sort(key=lambda R: _rot_dist(R, self.avoid_R) < np.pi / 2)
+            cands = cands[:1] + cands[1:]
+        for i, R in enumerate(cands):
+            d0 = (_yaw(R) - _yaw(Rc) + np.pi) % (2 * np.pi) - np.pi
+            for d in (d0, d0 - 2 * np.pi, d0 + 2 * np.pi):
+                if abs(j7 + J7_GAIN * d) < J7_LIMIT and (best is None or (self.avoid_R is None and abs(d) < abs(best[1]))):
+                    best = (R, d)
+            if self.avoid_R is not None and best is not None:
+                break
+        return best if best is not None else (R0, (_yaw(R0) - _yaw(Rc) + np.pi) % (2 * np.pi) - np.pi)
+
+    def _choose_turn(self):
+        """옮기며 돌릴 너트 yaw 변화 — `SquareExpert._choose_yaw` 와 같은 규칙(사각 구멍 90° 대칭 넷 · 금지 배치 제외 ·
+        감는 방향 셋 · 가장 작은 회전)인데 joint7 예측만 J7_GAIN 으로 고쳤다 (12-01 — 원래 식은 한계 쪽으로 돌았다)."""
+        g = self.geo
+        nut, Rn = g._nut()
+        phi = _yaw(Rn)
+        u = nut - g._handle()
+        u[2] = 0.0
+        u /= np.linalg.norm(u)
+        want = g._peg()[:2] - g._base()[:2]
+        j7 = g._j7()
+        best = None
+        for k in range(4):
+            d0 = (k * np.pi / 2 - phi + np.pi) % (2 * np.pi) - np.pi
+            c, sn = np.cos(d0), np.sin(d0)
+            u_end = np.array([c * u[0] - sn * u[1], sn * u[0] + c * u[1]])
+            if float(u_end @ want) < -SIDE_TOL * np.linalg.norm(want):
+                continue
+            for d in (d0, d0 - 2 * np.pi, d0 + 2 * np.pi):
+                if abs(j7 + J7_GAIN * d) < J7_LIMIT and (best is None or abs(d) < abs(best)):
+                    best = d
+        if best is not None:
+            return best
+        d0 = -(phi % (np.pi / 2))
+        return d0 + np.pi / 2 if d0 < -np.pi / 4 else d0
+
+    def _pick_wps(self, n, first=False):
+        """손잡이 위 정렬점(지나감) -> 파지점(멈춤). 손이 낮고 멀면 먼저 그 자리에서 천천히 든다(clear).
+        손목을 크게(TURN_SPLIT 넘게) 돌려야 하면 가는 길 중간에 반만 돈 경유점(turn)을 둬서 도는 방향을 joint7 안쪽으로 고정한다."""
+        g = self.geo
+        turn = 0.0
+        if self.R_grasp is None:
+            R, turn = self._grasp_choice()
+        else:                             # 다시 잴 때 180° 반대쪽 해로 바뀌지 않게 처음 고른 쪽에 붙인다
+            R = g._grasp_frame()
             flip = roll(R, np.pi)
             R = R if _rot_dist(R, self.R_grasp) <= _rot_dist(flip, self.R_grasp) else flip
         h = g._handle()
@@ -941,18 +1065,32 @@ class SquareSmoothExpert(SmoothExpert):
         wps = [dict(name="over", p=grasp + Z_UP * OVER_DZ, R=R, v=-Z_UP * V_OVER),
                dict(name="grasp", p=grasp, R=R, amax=A_GRASP)]
         if first:
-            p0 = self.ref(n)["P"]
+            s = self.ref(n)
+            p0 = s["P"]
             if np.linalg.norm(p0[:2] - grasp[:2]) > OVER_XY and p0[2] < h[2] + CLEAR_DZ:
                 wps.insert(0, dict(name="clear", p=np.r_[p0[:2], h[2] + CLEAR_DZ], v=C_V_LIFT, vmax=C_V_LIFT))
+            b = g._base()[:2]
+            inward = np.linalg.norm(p0[:2] - b) - np.linalg.norm(grasp[:2] - b) > IN_MIN
+            if inward and self._stretched(BENT_J4) and p0[2] > wps[-2]["p"][2] + 0.02:
+                # 펴진 팔로 몸쪽 아래에 있는 너트 — 지금 높이를 지키며 너트 위까지 수평으로 온 뒤 over 로 내린다
+                k = len(wps) - 2
+                wps.insert(k, dict(name="above", p=np.r_[grasp[:2], p0[2]], v=V_UP_PASS))
+            if abs(turn) > TURN_SPLIT:
+                k = len(wps) - 2                                  # over 바로 앞
+                a = wps[k - 1]["p"] if k > 0 else p0
+                mid = 0.5 * (np.asarray(a, float) + wps[k]["p"])
+                mid[2] = max(mid[2], wps[k]["p"][2])
+                wps.insert(k, dict(name="turn", p=mid, R=rot_z(turn / 2) @ s["R"], v=V_UP_PASS))
         return wps
 
     def _close(self, n):
         """닫는 동안은 **실제 자세**에 머문다 — 기준(몇 mm 아래)을 계속 겨냥하면 손끝이 테이블을 눌러 손가락이 안
         닫힌다 [11-27 시뮬: demo_0 · demo_1 개구 0.079 그대로 30 스텝, 손끝이 기준보다 4 mm 위에 막힘 ·
-        10-03 SquareScriptedExpert.hold 와 같은 현상]. 멈춰 있을 때라 기준을 옮겨도 행동은 0 이다."""
+        10-03 SquareScriptedExpert.hold 와 같은 현상].
+        12-01: 기준을 실제 자세로 **한 번에** 옮기던 것(set_rest)을 저크 연속 짧은 구간으로 바꿨다 — 사용자 "프로파일을 jerk까지
+        부드럽게 연결". 닫기 전에 ARRIVE_TOL 안에 들어온 뒤라 옮기는 거리는 1 cm 미만이다."""
         p, R = self.eef()
-        self.set_rest(p, R)
-        self.stay(n, "close", 1.0, steps=S_GRIP_BUDGET)
+        self.go(n, [dict(name="settle", p=p, R=R)], "close", 1.0, hold=S_GRIP_BUDGET)
         self.grip_reset()
         self.t_phase = n
 
@@ -970,7 +1108,7 @@ class SquareSmoothExpert(SmoothExpert):
         """손목 회전은 **부호까지** 들고 간다(turn_left, 감김 포함). 180° 근처에서 '짧은 쪽' 으로 다시 재면 방향이
         뒤집혀 joint7 한계에 걸렸다 [11-27 시뮬 demo_6: 시작 joint7 165° · 필요한 회전 −179° → 추종 오차 226 mm · 놓침]."""
         g = self.geo
-        self.turn_left = g._choose_yaw()
+        self.turn_left = self._choose_turn()
         self.yaw_prev = _yaw(g._nut()[1])
         self.go(n, self._transport_wps(n, first=True), "transport", 1.0)
         self.t_check = n
@@ -995,7 +1133,7 @@ class SquareSmoothExpert(SmoothExpert):
         dz = p[2] - nut[2]
         R_end = rot_z(turn) @ Rc
         low = dict(name="low", p=np.r_[xy, top - LOWER_END + dz], R=R_end, vmax=V_LOWER)
-        if self._engaged():
+        if self._engaged() and not self.unjam:     # 걸린 너트를 빼는 중이면 아래(up -> over -> low)로 들어 올린다
             return [low]
         wps = [dict(name="over", p=np.r_[xy, top + OVER_PEG_NUT + dz], R=R_end, v=-Z_UP * V_LOWER), low]
         if first and (nut[2] < top + OVER_PEG_NUT or abs(turn) > np.pi / 2):

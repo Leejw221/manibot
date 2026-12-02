@@ -254,6 +254,10 @@ def collect(cfg: DictConfig):
                     # 넓게 배우지만, 교정은 확실해야 한다 — 실패한 교정이 c=2 로 들어가면
                     # "실패로 이어진 행동" 라벨이 오염된다.
                     expert = Expert(raw, jitter=False)
+                    if last_action is not None and hasattr(expert, "takeover"):
+                        # 2026-12-01 사용자 "현재 있는 행동으로 부드럽게 정지하고 진행" — 마지막 정책 행동에서 감속해 멈춘 뒤
+                        # 전문가가 계획한다 (SmoothExpert.takeover). 예전 ScriptedExpert 계열은 그대로
+                        expert.takeover(np.asarray(last_action))
                 merger.clear()                     # 정책이 만들어 둔 예측은 버린다
                 last_action = None
                 action, mode = expert.act(), LABEL_INTV

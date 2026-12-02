@@ -68,6 +68,8 @@ def rmat(v):
 
 
 Z3 = np.zeros(3)
+# SmoothExpert.takeover 감속 길이 [step] = 마지막 정책 행동의 축별 최대 |a| x BRAKE_PER_UNIT, [MIN, MAX] 로 자름 (12-01 [내 선택])
+BRAKE_PER_UNIT, BRAKE_MIN, BRAKE_MAX = 10, 4, 12
 
 
 class ScriptedExpert:
@@ -317,6 +319,7 @@ class SmoothExpert:
         self.grip = -1.0
         self.done = False
         self.aborted = False
+        self._brake = None             # takeover() 가 채운다 — (마지막 정책 행동, 감속 스텝 수, 지금 몇 번째)
         self.log = []                  # (step, 단계) — 언제 계획을 새로 만들었나
 
     # ── 하위 클래스가 정한다 ──
@@ -433,8 +436,34 @@ class SmoothExpert:
                 return i
         return len(self.seg_end) - 1
 
+    # ── 넘겨받기 ──
+    def takeover(self, action, steps=None):
+        """정책에게서 넘겨받을 때 **정책의 마지막 행동에서 시작해 행동을 0 까지 부드럽게 줄여 멈춘 뒤** 계획한다.
+
+        2026-12-01 사용자: "현재 있는 행동으로 부드럽게 정지하고 진행해야하는거 아니야?" — 예전엔 넘겨받는 순간
+        실제 손끝의 위치·속도에서(가속도·저크는 0 으로) 곧바로 첫 경유점을 향해 계획해, 첫 행동이 정책의 마지막 행동과
+        달랐다 [측정 11-30: 행동 변화 중앙 0.14 · ~/claude/r18_rounds/late_intv/out/probe_s0_base.json].
+        감속 = 위치·회전 6 축에 7차 smoothstep 계수 s(x) = 1 - (35x⁴ - 84x⁵ + 70x⁶ - 20x⁷) 를 곱한다. s 는 양끝에서
+        1~3 차 도함수가 0 이라 행동이 저크까지 이어지고, 첫 행동 = 마지막 정책 행동이다. robosuite OSC delta 는 행동이
+        곧 이번 스텝 이동 명령이라 행동을 줄이면 팔이 그만큼 감속한다. 그리퍼는 마지막 명령 그대로(쥔 것을 놓지 않게).
+        감속 길이 = 축별 최대 |행동| x BRAKE_PER_UNIT 스텝을 [BRAKE_MIN, BRAKE_MAX] 로 자른다 [내 선택]."""
+        a = np.asarray(action, float).copy()
+        if steps is None:
+            steps = int(np.clip(np.ceil(BRAKE_PER_UNIT * np.abs(a[:6]).max()), BRAKE_MIN, BRAKE_MAX))
+        self._brake = (a, int(steps), 0)
+        self.phase = "brake"
+
     # ── 행동 ──
     def act(self):
+        if self._brake is not None:
+            a, T, k = self._brake
+            x = k / T
+            out = a.copy()
+            out[:6] *= 1.0 - (35 * x ** 4 - 84 * x ** 5 + 70 * x ** 6 - 20 * x ** 7)
+            self._brake = (a, T, k + 1) if k + 1 < T else None
+            self.grip = float(a[-1])
+            self.n += 1
+            return out
         if self.track is None:
             self._init_ref()
             self.start(self.n)
