@@ -110,7 +110,7 @@ class VipEncoder(nn.Module):
 
 class VipStgDiffusionModel(DiffusionModel):
     def __init__(self, config, num_bins, crop_shape, size, frozen_stages, head_hidden=(), image_only=False,
-                 encoder="vip"):
+                 encoder="vip", head_state_dims=(), head_state_delta_dims=()):
         n_cameras = len(config.image_features)
         if encoder == "resnet18":
             # base DP 와 같은 생성자 — 인코더·UNet·스케줄러가 policy=diffusion 과 똑같다(결정 25)
@@ -145,7 +145,18 @@ class VipStgDiffusionModel(DiffusionModel):
         self.per_step = self.state_dim + feat_dim * n_cameras
         global_cond_dim = self.per_step * config.n_obs_steps
         self.stg_image_only = bool(image_only)
-        in_dim = (feat_dim * n_cameras * config.n_obs_steps) if self.stg_image_only else global_cond_dim
+        # 12-02 사용자: "이미지+gripper만 넣어주는거지" — image_only 헤드에 state 중 이 성분만 더한다(그리퍼 = 9 개 중 7·8).
+        #   손끝 위치·자세는 여전히 뺀다(몇 안 되는 시연 궤적을 외우는 지름길). 빈 값 = 예전 image_only 그대로.
+        self.stg_state_dims = [int(i) for i in head_state_dims]
+        # 12-02 사용자: "이미지하고 robot state 변화량과 그리퍼 값을 넣어주면" — 관측 프레임 사이 state 차이(예: 손끝 위치 0·1·2)를
+        #   한 번 더한다. 절대 위치는 빼고 움직임만 — 같은 자리를 '지나가는 중'과 '멈춘 중'을 헤드가 가를 수 있게.
+        self.stg_delta_dims = [int(i) for i in head_state_delta_dims]
+        if (self.stg_state_dims or self.stg_delta_dims) and not self.stg_image_only:
+            raise ValueError("head_state_dims · head_state_delta_dims 는 image_only 헤드에만 — 아니면 state 전체가 이미 들어간다")
+        if self.stg_delta_dims and config.n_obs_steps < 2:
+            raise ValueError("head_state_delta_dims 는 관측 프레임이 2 개 이상일 때만")
+        in_dim = ((feat_dim * n_cameras + len(self.stg_state_dims)) * config.n_obs_steps
+                  + len(self.stg_delta_dims) * (config.n_obs_steps - 1)) if self.stg_image_only else global_cond_dim
         if not head_hidden:
             self.stg_head = nn.Linear(in_dim, num_bins, bias=False)     # 예전 판과 같은 모양·키
         else:
@@ -159,7 +170,12 @@ class VipStgDiffusionModel(DiffusionModel):
         """global_cond (B, To * (state + 카메라 특징)) -> STG 헤드 입력. image_only 면 프레임마다 state 뒤 카메라 구간만."""
         if not self.stg_image_only:
             return global_cond
-        return global_cond.reshape(global_cond.shape[0], -1, self.per_step)[..., self.state_dim:].flatten(1)
+        x = global_cond.reshape(global_cond.shape[0], -1, self.per_step)
+        out = torch.cat([x[..., self.stg_state_dims], x[..., self.state_dim:]], dim=-1).flatten(1) if self.stg_state_dims \
+            else x[..., self.state_dim:].flatten(1)
+        if self.stg_delta_dims:                     # 정규화된 state 의 프레임 간 차이 (B, (To-1) * len)
+            out = torch.cat([out, (x[:, 1:, self.stg_delta_dims] - x[:, :-1, self.stg_delta_dims]).flatten(1)], dim=-1)
+        return out
 
     def _prepare_global_conditioning(self, batch):
         if self.encoder_type == "resnet18":
@@ -199,14 +215,15 @@ class VipStgDiffusionModel(DiffusionModel):
 
 class VipStgDiffusionPolicy(DiffusionPolicy):
     def __init__(self, config, num_bins, crop_shape, size, frozen_stages, encoder_lr_scale, optim,
-                 head_hidden=(), image_only=False, encoder="vip"):
+                 head_hidden=(), image_only=False, encoder="vip", head_state_dims=(), head_state_delta_dims=()):
         # DiffusionPolicy.__init__ 은 DiffusionModel(ResNet18) 을 만든다 — 같은 일을 STG 헤드가 붙은 모델로 한다.
         PreTrainedPolicy.__init__(self, config)
         config.validate_features()
         self.config = config
         self._queues = None
         self.diffusion = VipStgDiffusionModel(config, num_bins, crop_shape, size, frozen_stages,
-                                              head_hidden=head_hidden, image_only=image_only, encoder=encoder)
+                                              head_hidden=head_hidden, image_only=image_only, encoder=encoder,
+                                              head_state_dims=head_state_dims, head_state_delta_dims=head_state_delta_dims)
         self.encoder_lr_scale = float(encoder_lr_scale)
         self._optim = dict(optim)
         self.stg_weight = 0.0  # 학습기가 warmup 으로 올린다
@@ -280,7 +297,8 @@ def make_vip_stg_policy(cfg, dataset_meta, stats):
         config, num_bins=vs.num_bins, crop_shape=cfg.crop_shape, size=vs.size,
         frozen_stages=list(vs.frozen_stages), encoder_lr_scale=vs.encoder_lr_scale,
         head_hidden=list(vs.get("head_hidden", None) or []), image_only=bool(vs.get("image_only", False)),
-        encoder=vs.get("encoder", "vip"),
+        encoder=vs.get("encoder", "vip"), head_state_dims=list(vs.get("head_state_dims", None) or []),
+        head_state_delta_dims=list(vs.get("head_state_delta_dims", None) or []),
         optim={"lr": cfg.optimizer_lr, "betas": cfg.optimizer_betas, "eps": cfg.optimizer_eps,
                "weight_decay": cfg.optimizer_weight_decay})
     if policy.diffusion.encoder_type == "vip":

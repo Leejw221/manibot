@@ -108,13 +108,21 @@ def intv_robot_pool(episode_data_index, action_mode, n_demo, delta, k_preintv=15
     return add, add_intv
 
 
-def chunk_rates(d, episode_data_index, delta, method, gamma):
+def chunk_rates(d, episode_data_index, delta, method, gamma, pad="fixed"):
     """(N,) 샘플 t 의 STG 진척률. d: (N,) 프레임별 남은 스텝 추정(score_stg) · delta: 행동 창 오프셋(t-1..t+14).
     창의 행동마다 r_k = d(o_j) - d(o_{j+1}) (j = t+delta[k], 그 행동 전후 관측). 창이 에피소드 밖이면 경계 프레임의 d 를
-    쓴다 — 행동 패딩과 같은 규칙이라 끝 구간은 진척 0 칸이 섞인다(결정 4, 분모 고정).
+    쓴다 — 행동 패딩과 같은 규칙이라 끝 구간은 진척 0 칸이 섞인다.
       two  = sum_k r_k / H = (d_{t-1} - d_{t+15}) / H     양 끝 (결정 4)
       disc = sum_k gamma^k r_k / sum_k gamma^k              칸마다의 진척을 할인 평균 (10-22)
-    STG 가 정확하고 정상 속도면 둘 다 1 이다(한 스텝에 남은 스텝 1 감소)."""
+    pad = 창이 에피소드 밖으로 나간(패딩) 칸을 분모에 넣는가.
+      fixed = 넣는다(결정 4, 분모 고정) — 끝 15 샘플은 STG 가 정확해도 (남은 칸+1)/16 로 깎인다.
+      real  = 실제 칸만 합하고 실제 칸 수(disc 는 실제 칸의 gamma 합)로 나눈다 — 사용자 12-02: "padding한게 8이면,
+              STG(8)-STG(1)을 8로 나눠서 그 샘플을 평가하자" · 안전장치 없이("전체 robot action class의 가중치를 샘플들이
+              나눠갖는거니까"). 근거: R2 성공 판 끝 15 프레임(꽂기 마무리) STG 가중이 x0.48~0.54 로 행동 품질과 무관하게 깎였다
+              (stage_weights.py). 실제 칸이 1~2 개인 맨 끝은 값이 튄다(R2 표준편차 2~6) — 받아들인 비용.
+    STG 가 정확하고 정상 속도면 둘 다 1 이다(한 스텝에 남은 스텝 1 감소) — real 이면 끝 구간·첫 샘플도 1."""
+    if pad not in ("fixed", "real"):
+        raise ValueError(f"pad={pad!r} — fixed | real")
     delta = np.asarray(delta)
     if not np.array_equal(delta, np.arange(delta[0], delta[0] + len(delta))):
         raise ValueError(f"행동 창이 연속이 아니다: {delta.tolist()}")
@@ -129,8 +137,16 @@ def chunk_rates(d, episode_data_index, delta, method, gamma):
     out = np.empty(len(d))
     for s, e in zip(episode_data_index["from"], episode_data_index["to"]):
         s, e = int(s), int(e)
-        w = d[np.clip(np.arange(s, e)[:, None] + offs, s, e - 1)]
-        out[s:e] = ((w[:, :-1] - w[:, 1:]) * g).sum(1) / g.sum()
+        idx = np.arange(s, e)[:, None] + offs
+        w = d[np.clip(idx, s, e - 1)]
+        r = (w[:, :-1] - w[:, 1:]) * g
+        if pad == "fixed":
+            out[s:e] = r.sum(1) / g.sum()
+        else:
+            inside = (idx >= s) & (idx <= e - 1)
+            real = inside[:, :-1] & inside[:, 1:]              # 칸 앞뒤 관측이 둘 다 에피소드 안
+            den = (real * g).sum(1)
+            out[s:e] = np.where(den > 0, (r * real).sum(1) / np.where(den > 0, den, 1.0), 0.0)
     return out
 
 

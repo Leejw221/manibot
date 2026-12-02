@@ -92,6 +92,22 @@ def test_chunk_rates_with_perfect_stg():
     assert np.allclose(chunk_rates(d, edi, DELTA, "disc", 1.0), two)   # gamma = 1 이면 두 방식이 같다
 
 
+def test_chunk_rates_real_pad_divides_by_real_steps():
+    # pad=real (12-02 사용자): STG 가 정확하면 끝 구간·첫 샘플도 1 — 패딩 칸을 분모에서 뺀다
+    edi = {"from": np.array([0, 40]), "to": np.array([40, 70])}
+    d = steps_to_go(edi).astype(float)
+    assert np.allclose(chunk_rates(d, edi, DELTA, "two", 0.9, "real"), 1.0)
+    assert np.allclose(chunk_rates(d, edi, DELTA, "disc", 0.9, "real"), 1.0)
+    # 실제 칸 8 개(끝에서 8 번째 샘플)에서 d 가 4 만 줄면 4/8 — fixed 는 4/16
+    d2 = d.copy()
+    t = 32                                                    # 창 = 관측 31..39 가 실제(8 칸), 40.. 은 다음 에피소드라 패딩
+    d2[32:40] = d[31] - np.minimum(np.arange(1, 9), 4)        # 31->35 까지 4 감소 후 정지
+    assert chunk_rates(d2, edi, DELTA, "two", 0.9, "real")[t] == pytest.approx(4 / 8)
+    assert chunk_rates(d2, edi, DELTA, "two", 0.9, "fixed")[t] == pytest.approx(4 / 16)
+    with pytest.raises(ValueError):
+        chunk_rates(d, edi, DELTA, "two", 0.9, "both")
+
+
 def test_chunk_rates_discount_weights_each_step():
     # 창 안 k 번째 행동에서만 d 가 3 떨어지면 two = 3/16, disc = 0.9^k * 3 / sum 0.9^j
     edi = {"from": np.array([0]), "to": np.array([60])}
@@ -380,6 +396,15 @@ def test_stg_head_image_only_slice_and_legacy_keys():
     new = build([])
     gc = torch.arange(2 * 2 * (9 + 2048), dtype=torch.float32).reshape(2, -1)
     assert torch.equal(new.diffusion.stg_input(gc), gc.reshape(2, 2, 9 + 2048)[..., 9:].flatten(1))
+    grip = build(["policy.vip_stg.head_state_dims=[7,8]"])          # 12-02: 이미지 + 그리퍼(state 7·8)
+    assert torch.equal(grip.diffusion.stg_input(gc),
+                       torch.cat([gc.reshape(2, 2, 9 + 2048)[..., 7:9], gc.reshape(2, 2, 9 + 2048)[..., 9:]], -1).flatten(1))
+    assert grip.diffusion.stg_head[0].in_features == (2 + 2048) * 2
+    gv = build(["policy.vip_stg.head_state_dims=[7,8]", "policy.vip_stg.head_state_delta_dims=[0,1,2]"])   # 12-02: + 손끝 위치 변화
+    x = gc.reshape(2, 2, 9 + 2048)
+    want = torch.cat([torch.cat([x[..., 7:9], x[..., 9:]], -1).flatten(1), (x[:, 1, 0:3] - x[:, 0, 0:3])], -1)
+    assert torch.equal(gv.diffusion.stg_input(gc), want)
+    assert gv.diffusion.stg_head[0].in_features == (2 + 2048) * 2 + 3
     old = build(["~policy.vip_stg.head_hidden", "~policy.vip_stg.image_only"])
     head = old.diffusion.stg_head
     assert isinstance(head, torch.nn.Linear) and head.in_features == (9 + 2048) * 2 and head.bias is None

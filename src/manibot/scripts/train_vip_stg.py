@@ -187,7 +187,7 @@ def round_weights(cfg, base, edi):
     if vs.intv_robot:
         add, add_intv = intv_robot_pool(edi, mode, n_demo, base.delta_indices[ACTION])
         keep, floor = keep | add, floor | add_intv
-    rate = chunk_rates(sc["d"], edi, base.delta_indices[ACTION], vs.rate, vs.gamma)
+    rate = chunk_rates(sc["d"], edi, base.delta_indices[ACTION], vs.rate, vs.gamma, vs.get("rate_pad", "fixed"))
     ep = np.repeat(np.arange(len(edi["to"])), edi["to"] - edi["from"])
     kind = np.where(~keep, -1, np.where(ep < n_demo, 0, np.where(floor, 1, 2)))   # -1 제외 · 0 시연 · 1 개입 · 2 robot
     if vs.weighting not in ("linear", "batch_share", "sirius", "sirius_stg") + ROBOT_MODES:
@@ -208,7 +208,7 @@ def round_weights(cfg, base, edi):
               **{m: (lambda m=m: robot_weights(rate, kind, m, ep_success)) for m in ROBOT_MODES}}.get(
         vs.weighting, lambda: linear_weights(rate, kind))()
     info = {"stg_scores": str(vs.stg_scores), "scored_by": str(sc["checkpoint"]), "rate": str(vs.rate),
-            "gamma": float(vs.gamma), "weighting": str(vs.weighting), "excluded_frames": int((~keep).sum()),
+            "rate_pad": str(vs.get("rate_pad", "fixed")), "gamma": float(vs.gamma), "weighting": str(vs.weighting), "excluded_frames": int((~keep).sum()),
             "intv_robot": bool(vs.intv_robot), "stg_excluded_frames": int((~stg_keep).sum()),
             "stg_success_only": bool(vs.get("stg_success_only"))}
     if ep_success is not None:
@@ -268,7 +268,12 @@ def load_dp_into(policy, ckpt, device):
     이 모델의 parameters() 에서 헤드를 뺀 순서와 같아야 한다(헤드가 맨 끝) — 다르면 멈춘다."""
     from safetensors.torch import load_file
     ckpt = Path(ckpt)
-    missing, unexpected = policy.load_state_dict(load_file(str(ckpt / "model.safetensors")), strict=False)
+    sd = load_file(str(ckpt / "model.safetensors"))
+    # 12-02: 헤드 입력이 바뀌면(head_state_dims) 체크포인트의 (학습 안 된) 헤드 가중치와 모양이 다르다 — 그때만 그 키를 버리고
+    # 헤드를 새로 초기화한다(헤드만 학습하는 모드라 어차피 처음부터 배운다). 모양이 같으면 예전과 똑같이 싣는다.
+    own = policy.state_dict()
+    sd = {k: v for k, v in sd.items() if not (k.startswith("diffusion.stg_head.") and k in own and own[k].shape != v.shape)}
+    missing, unexpected = policy.load_state_dict(sd, strict=False)
     # 일반 DP(헤드 키 없음) 또는 라운드 정책(train_vip_stg, STG 가중 0 이라 헤드 키는 있지만 학습 안 된 값) 둘 다 받는다
     if unexpected or any(not k.startswith("diffusion.stg_head.") for k in missing):
         raise ValueError(f"정책 체크포인트 키가 안 맞는다 — 남는 키 {list(unexpected)[:5]} · 빠진 키 {list(missing)[:5]}")

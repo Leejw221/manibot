@@ -47,6 +47,8 @@ policy:
     num_bins: 512
     head_hidden: [256, 256]     # 희민 e180fad '논문 구성' MLP 헤드 (2026-11-25). [] = 예전 선형층 하나
     image_only: true            # 헤드는 카메라 특징만(state 는 UNet 에만). 키가 없는 예전 설정(R1~R3)은 선형·global_cond 전체
+    head_state_dims: null       # image_only 헤드에 더할 state 성분 번호 (12-02 사용자 "이미지+gripper") — [7, 8] = 그리퍼 · null = 카메라만
+    head_state_delta_dims: null # image_only 헤드에 더할 state 성분의 프레임 간 차이 (12-02 사용자 "robot state 변화량") — [0, 1, 2] = 손끝 위치
     bc_batch: 64                # train.batch_size 와 같게 둔다 — BC 쪽 배치는 기존 base 와 같다
     stg_batch: 64
     val_fraction: 0.2           # STG 풀에서만 뺀다. BC 는 모든 에피소드
@@ -59,6 +61,7 @@ policy:
     stg_scores: null            # score_stg 의 npz — 직전 라운드 모델 STG(EMA)의 프레임별 d (R1 = base, 계획 결정 7)
     rate: two                   # two = 양 끝 (d_{t-1} - d_{t+15}) / 16 · disc = 칸마다 진척의 gamma 할인 평균
     gamma: 0.9                  # rate=disc 전용
+    rate_pad: fixed             # fixed = 창의 패딩 칸도 분모에(결정 4) · real = 실제 칸 수로 나눔(12-02 사용자, 끝 구간이 안 깎임)
     weighting: linear           # linear = 시연 1 · 개입 max(1,Δ) · robot max(0,Δ) 를 곱해 배치 크기로 평균 (10-22 결정)
                                 # batch_share = (가) 배치 몫 max(0,Δ)/Σ, 시연·개입 하한 1/B (비교 실험용)
                                 # sirius = 같은 풀에 SIRIUS 클래스 상수 가중(시연 1 · 개입 0.5/P · robot 나머지, preintv 0) — 가중 규칙만 바꾼 비교 (10-24 결정 22)
