@@ -1,0 +1,18 @@
+# @package _global_
+
+# can_ph50 과 환경·규약이 같고 **시연이 5 개** — "실패 상태 초반 개입" Can 실험의 base (2026-12-02 사용자: "can은 5개로 진행해도
+# 어느정도 성공률이 나오니까 빠르게 진행할 수 있을거야"). 개입 전문가 = manibot.envs.can_expert.CanSmoothExpert (수집 명령에서 준다).
+# can_ph5 = can_ph50 의 sorted(perm[:5]) = 에피소드 [2, 4, 18, 23, 36] · 599 프레임
+#   perm = np.random.default_rng(0).permutation(50) — ~/claude/prep_can_subsets.sh 의 ph20(perm[:20])·ph30 과 같은 순열(ph5 ⊂ ph20 ⊂ ph30).
+# 만든 법: python ~/claude/r18_rounds/can_late/subset_zarr.py data/can_ph50_zarr data/can_ph5_zarr 2 4 18 23 36
+#   (원본 hdf5 가 jungwook 에 없어 zarr 에서 잘랐다. stats 는 그 5 개로 다시 쟀다.)
+defaults:
+  - robomimic_can
+  - _self_
+
+task:
+  name: can_ph5
+  dataset_root: ${oc.env:MANIBOT_DATASETS_DIR,data}/can_ph5_zarr
+  sim:
+    # collect_intervention 이 개입 때 넘겨주는 전문가 — robomimic_can 엔 이 칸이 없어 명령에서 덮어쓸 수 없었다(12-02)
+    intervention_expert: manibot.envs.can_expert.CanSmoothExpert
