@@ -15,6 +15,7 @@
 - chunk_rates: 직전 라운드 STG 의 d 로 샘플 행동 창의 진척률(양 끝 / 할인). BC 배치 가중(policies/vip_stg.py)이 쓴다.
 - linear_weights: 진척률을 샘플 가중으로(시연 1 · 개입 max(1,Δ) · robot max(0,Δ)) — 기본 방식(weighting=linear).
 - sirius_weights: 같은 풀에 SIRIUS 클래스 상수 가중(weighting=sirius, 10-24 결정 22) — 가중 규칙만 바꾼 비교 조건.
+- uniform_weights: 같은 풀에 모두 1(weighting=uniform, 12-08) — 비가중 비교군.
 - intv_robot_pool: 개입 에피소드의 개입 전 robot 샘플을 BC 풀에 더할 때(intv_robot=true, 11-03) 행동 창 과반으로 클래스.
 """
 
@@ -78,6 +79,28 @@ def round_pools(episode_data_index, action_mode, n_demo):
         else:
             keep[s:e] = True
     return keep, floor
+
+
+def robot_episode_labels(labels, d, episode_data_index, action_mode, n_demo, how):
+    """(N,) STG 정답 — 개입 없는 판(시연 뒤 · 개입 라벨 없음)만 직전 헤드 예측 d 로 바꾼다. 시연·개입 판은 그대로.
+    사용자 12-02: "개입없는 에피소드 라벨을 stg로하면 어떨까" — 실제 남은 스텝은 정체·머뭇거림 중에도 1씩 줄어 같은 화면에
+    다른 정답이 붙는다(같은 날 정체 분석: 헤드 입력을 늘려도 정체 가중이 안 내려감). 예측 d 는 화면으로 매기므로 정체에서 평평하다.
+      actual = 지금 그대로(steps_to_go) · pred = round(d) · min = min(실제, round(d)) — 실제로 N 스텝에 끝냈으면 그 상태에서
+      N 스텝 안에 끝낼 수 있다는 상한이라, 예측이 더 크면 실제를 남긴다(헤드보다 빨리 간 판의 정보는 버리지 않는다).
+    대가: 그 판에서 헤드는 직전 헤드의 답을 다시 배운다(틀린 추정이 굳을 수 있다)."""
+    if how == "actual":
+        return labels
+    if how not in ("pred", "min"):
+        raise ValueError(f"robot_episode_label={how!r} — actual | pred | min")
+    mode = np.asarray(action_mode).ravel()
+    pred = np.maximum(np.rint(np.asarray(d, dtype=float)), 0).astype(labels.dtype)
+    out = labels.copy()
+    for ep, (s, e) in enumerate(zip(episode_data_index["from"], episode_data_index["to"])):
+        s, e = int(s), int(e)
+        if ep < n_demo or (mode[s:e] == LABEL_INTV).any():
+            continue
+        out[s:e] = pred[s:e] if how == "pred" else np.minimum(labels[s:e], pred[s:e])
+    return out
 
 
 def intv_robot_pool(episode_data_index, action_mode, n_demo, delta, k_preintv=15):
@@ -189,6 +212,14 @@ def sirius_stg_weights(rate, kind):
         m = s.mean()
         w[robot] = w[robot] * (s / m if m > 0 else 0.0)
     return w
+
+
+def uniform_weights(kind):
+    """(N,) 비가중 비교군 (weighting=uniform, 2026-12-08 사용자 — AI로봇 최종 발표 교수님 피드백 "normal data increased
+    training 도 넣어서 SIRIUS·STG 둘 다 그보다 낫다는 것을 보여라"). 풀(kind >= 0)은 sirius·sirius_stg 와 같고 모두 1 —
+    클래스 비율은 데이터에 있는 그대로다. 풀을 같게 둔 이유: PI 과반 청크 제외까지 바꾸면 SIRIUS 와 두 가지가 달라져
+    가중 규칙의 효과만 떼어 볼 수 없다(사용자 12-08 "한 가지만"). 제외(-1)는 0."""
+    return np.where(np.asarray(kind) < 0, 0.0, 1.0)
 
 
 def robot_weights(rate, kind, mode, ep_success=None):

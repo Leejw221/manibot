@@ -85,10 +85,12 @@ from manibot.datasets.joint_stg import (
     chunk_rates,
     intv_robot_pool,
     linear_weights,
+    robot_episode_labels,
     robot_weights,
     round_pools,
     sirius_stg_weights,
     sirius_weights,
+    uniform_weights,
     stg_pool,
     stg_val_episodes,
     steps_to_go,
@@ -190,8 +192,8 @@ def round_weights(cfg, base, edi):
     rate = chunk_rates(sc["d"], edi, base.delta_indices[ACTION], vs.rate, vs.gamma, vs.get("rate_pad", "fixed"))
     ep = np.repeat(np.arange(len(edi["to"])), edi["to"] - edi["from"])
     kind = np.where(~keep, -1, np.where(ep < n_demo, 0, np.where(floor, 1, 2)))   # -1 제외 · 0 시연 · 1 개입 · 2 robot
-    if vs.weighting not in ("linear", "batch_share", "sirius", "sirius_stg") + ROBOT_MODES:
-        raise ValueError(f"policy.vip_stg.weighting={vs.weighting!r} — linear | batch_share | sirius | sirius_stg | "
+    if vs.weighting not in ("linear", "batch_share", "sirius", "sirius_stg", "uniform") + ROBOT_MODES:
+        raise ValueError(f"policy.vip_stg.weighting={vs.weighting!r} — linear | batch_share | sirius | sirius_stg | uniform | "
                          + " | ".join(ROBOT_MODES))
     ep_success = None
     if vs.weighting in ("robot_success", "robot_success_stg") or vs.get("stg_success_only"):
@@ -205,12 +207,19 @@ def round_weights(cfg, base, edi):
         # 개입 없는 풀의 실패 판 끝은 목표가 아니므로 STG 풀에서 뺀다(BC 풀은 그대로). 노션 「AI로봇 최종 발표 실험 구성」.
         stg_keep = stg_keep & ep_success
     weight = {"sirius": lambda: sirius_weights(kind), "sirius_stg": lambda: sirius_stg_weights(rate, kind),
+              "uniform": lambda: uniform_weights(kind),
               **{m: (lambda m=m: robot_weights(rate, kind, m, ep_success)) for m in ROBOT_MODES}}.get(
         vs.weighting, lambda: linear_weights(rate, kind))()
+    actual = steps_to_go(edi)
+    how = str(vs.get("robot_episode_label", "actual"))
+    labels = robot_episode_labels(actual, sc["d"], edi, mode, n_demo, how)
+    changed = labels != actual
     info = {"stg_scores": str(vs.stg_scores), "scored_by": str(sc["checkpoint"]), "rate": str(vs.rate),
             "rate_pad": str(vs.get("rate_pad", "fixed")), "gamma": float(vs.gamma), "weighting": str(vs.weighting), "excluded_frames": int((~keep).sum()),
             "intv_robot": bool(vs.intv_robot), "stg_excluded_frames": int((~stg_keep).sum()),
-            "stg_success_only": bool(vs.get("stg_success_only"))}
+            "stg_success_only": bool(vs.get("stg_success_only")),
+            "robot_episode_label": how, "relabeled_frames": int((changed & stg_keep).sum()),
+            "relabel_mean_shift": float((labels - actual)[changed & stg_keep].mean()) if (changed & stg_keep).any() else 0.0}
     if ep_success is not None:
         info["episode_success"] = {"file": str(vs.episode_success),
                                    "robot_frames_success": int((ep_success & (kind == 2)).sum()),
@@ -221,8 +230,9 @@ def round_weights(cfg, base, edi):
                       "rate_le0": float((r <= 0).mean()) if len(r) else None,
                       "w_mean": float(w.mean()) if len(w) else None, "w_max": float(w.max()) if len(w) else None}
     np.savez(Path(cfg.log_dir) / "round_weights.npz", rate=rate, keep=keep, floor=floor, kind=kind, d=sc["d"],
-             weight=weight, stg_keep=stg_keep)
-    return {"keep": keep, "stg_keep": stg_keep, "floor": floor, "rate": rate, "weight": weight, "info": info}
+             weight=weight, stg_keep=stg_keep, stg_label=labels)
+    return {"keep": keep, "stg_keep": stg_keep, "floor": floor, "rate": rate, "weight": weight, "info": info,
+            "labels": labels}
 
 
 def measure_lambda(trainer, steps, every):
@@ -400,13 +410,13 @@ def main(cfg: DictConfig):
                                  drop_n_last_frames=drop_last).indices
     val_eps = stg_val_episodes(len(edi["from"]), vs.val_fraction, vs.split_seed)
     stg_idx = stg_pool(edi, val_eps)
-    labels = steps_to_go(edi)
+    labels = steps_to_go(edi) if rnd is None else rnd["labels"]    # 라운드면 robot_episode_label 규칙을 거친 정답
     if rnd is not None:
         bc_idx = np.asarray(bc_idx)                      # EpisodeAwareSampler.indices 는 list
         bc_idx, stg_idx = bc_idx[rnd["keep"][bc_idx]], stg_idx[rnd["stg_keep"][stg_idx]]
     if rnd is None:
         bc_extra = {}
-    elif vs.weighting in ("linear", "sirius", "sirius_stg") + ROBOT_MODES:   # 모두 미리 계산한 샘플 가중을 (1/B)Σ w·l 로
+    elif vs.weighting in ("linear", "sirius", "sirius_stg", "uniform") + ROBOT_MODES:   # 모두 미리 계산한 샘플 가중을 (1/B)Σ w·l 로
         bc_extra = {"bc_weight": rnd["weight"]}
     else:
         bc_extra = {"bc_rate": rnd["rate"], "bc_floor": rnd["floor"]}

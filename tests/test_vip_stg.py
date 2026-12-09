@@ -20,11 +20,13 @@ from manibot.datasets.joint_stg import (
     chunk_rates,
     intv_robot_pool,
     linear_weights,
+    robot_episode_labels,
     round_pools,
     sirius_weights,
     stg_pool,
     stg_val_episodes,
     steps_to_go,
+    uniform_weights,
 )
 from manibot.policies.vip_stg import batch_shares
 
@@ -138,6 +140,24 @@ def test_round_pools_rules():
         round_pools(edi, np.where(np.arange(14) == 6, 2, mode), n_demo=1)
 
 
+def test_robot_episode_labels_only_touch_episodes_without_intervention():
+    # 시연 1(4) · 개입 판(6) · 무개입 판(5, 가운데 정체 — 예측은 화면대로 평평)
+    edi = {"from": np.array([0, 4, 10]), "to": np.array([4, 10, 15])}
+    mode = np.array([0] * 4 + [0, 0, 0, 1, 1, 1] + [0] * 5)
+    actual = steps_to_go(edi)                                  # 무개입 판 = 4 3 2 1 0
+    d = np.array([9.0] * 10 + [2.2, 1.6, 1.6, 1.4, 0.2])
+    pred = robot_episode_labels(actual, d, edi, mode, 1, "pred")
+    low = robot_episode_labels(actual, d, edi, mode, 1, "min")
+    assert pred[:10].tolist() == actual[:10].tolist() and low[:10].tolist() == actual[:10].tolist()
+    assert pred[10:].tolist() == [2, 2, 2, 1, 0]
+    assert low[10:].tolist() == [2, 2, 2, 1, 0]                # 실제 4 3 2 1 0 과 예측 중 작은 값
+    fast = robot_episode_labels(actual, np.r_[d[:10], [6.0, 5.0, 4.0, 3.0, 1.0]], edi, mode, 1, "min")
+    assert fast[10:].tolist() == [4, 3, 2, 1, 0]               # 헤드 예상보다 빨리 끝난 판은 실제가 남는다
+    assert robot_episode_labels(actual, d, edi, mode, 1, "actual") is actual
+    with pytest.raises(ValueError):
+        robot_episode_labels(actual, d, edi, mode, 1, "smooth")
+
+
 def test_intv_robot_pool_majority():
     # 시연 4 · 개입 에피소드(robot 40 -> 개입 20, 개입 시점 o = 40) · 무개입 robot 4. 창 t-1..t+14, 개입 직전 15 = preintv.
     # 손 계산: preintv 칸 수 = t<=o-15 이면 t-o+30, 아니면 o-t+1 · 과반(동률은 preintv 아님)
@@ -197,6 +217,12 @@ def test_sirius_stg_weights_rule():
     np.testing.assert_allclose(sirius_stg_weights(np.zeros(9), kind)[kind == 2], 0.0)       # s 가 모두 0 -> robot 0
     k1 = np.array([0, 0, 0, 0, 1, 2, 2, 2])                                                    # P(demo) 0.5 -> robot 몫 0 (R1 처럼)
     np.testing.assert_allclose(sirius_stg_weights(np.ones(8), k1), sirius_weights(k1))
+
+
+def test_uniform_weights_rule():
+    # 비가중 비교군(12-08): 풀(sirius 와 같은 kind)은 모두 1, 제외만 0 — 클래스 비율은 데이터 그대로
+    kind = np.array([-1, 0, 0, 0, 1, 2, 2, 2, 2, 2])
+    assert uniform_weights(kind).tolist() == [0, 1, 1, 1, 1, 1, 1, 1, 1, 1]
 
 
 def test_joint_dataset_carries_round_rate():
